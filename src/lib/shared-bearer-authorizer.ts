@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { LambdaFunctionURLEvent } from "aws-lambda";
+import { CLOUD_DEVICE_PREFIX, verifyCloudDevice } from "./cloud-issued-credential";
 import { verifyDeviceCredential, type DeviceIdentity } from "./device-credential";
 
 interface GetParameterInput {
@@ -80,6 +81,10 @@ export async function authorizeSharedBearer(
   const bearer = extractBearer(event);
   if (bearer === undefined) return { kind: "missing" };
   if (bearer === null) return { kind: "invalid_header" };
+  if (bearer.startsWith(CLOUD_DEVICE_PREFIX)) {
+    const device = allowDeviceCredential ? await verifyCloudDevice(bearer) : undefined;
+    return device ? { kind: "ok", device } : { kind: "invalid_token" };
+  }
   const expected = await loadExpectedToken(parameterName);
   if (tokensEqual(bearer, expected)) return { kind: "ok" };
   const device = allowDeviceCredential ? verifyDeviceCredential(bearer, expected) : undefined;

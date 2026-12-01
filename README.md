@@ -94,3 +94,53 @@ The handlers use these entries:
 SSM authorization-configuration failures. Known failures emit the canonical
 `ACTION:SLACK_HANDLED_ERROR_HE1=` marker. Unexpected failures emit
 `RequestId FAILED`; successful requests emit `RequestId SUCCESS`.
+
+## Managed installation enrollment
+
+The private functions in `cloudformation/private-enrollment-issuer.yaml` support
+the Devices page in Label Ninja Cloud. The existing browser pairing handlers
+retain their original roles and packages. Each private function has its own code
+directory and execution role. Neither function has a Function URL.
+
+1. An ordinary, authenticated, successful managed installation or version upgrade
+   reports the public Windows installation key for the observed PC. DM Support
+   stores the key fingerprint, installation ID and physical identity. The normal
+   KDS registration associates the physical PC with its store and server ID.
+   These events can arrive in either order. The public key contains no tenant grant.
+2. The Windows application signs a short-lived RSA process challenge with its
+   non-exportable Windows installation key. The catalog endpoint passes this
+   bounded announcement to the private verifier. The verifier checks the public
+   installation key, current physical registration, active store and revision
+   before publishing an offer. The browser sees the computer and store.
+3. **Connect** records the existing group member's consent. The enrollment table's
+   keys-only stream wakes the private issuer. A dedicated P-256 KMS key signs a
+   device-scoped v3 credential. The transaction that publishes its one-use
+   process envelope rechecks membership, installation key, KDS revision, offer,
+   private attestation and existing cloud ownership. A duplicate stream record
+   cannot publish a second grant. Windows verifies the grant with catalog-sync,
+   commits the settings, then starts its normal authenticated synchronization.
+4. The device-facing cloud handlers verify the v3 signature using the reviewed
+   public key and read the current KDS revision. An inactive, moved or replaced
+   KDS cannot use its stale registration. Existing v1 and v2 credentials retain
+   their existing behavior.
+
+### Piloting a reviewed release
+
+Create the KDS claims and enrollment tables first and capture the enrollment
+table's exact stream ARN. Validate and package the private SAM template using
+its two separate code directories. Deploy it with `ConsumeConsents=false`.
+The private key stays in KMS. Obtain the DER public key using KMS GetPublicKey
+on the stack's exact SigningKeyArn, then set the base64 DER value as
+`LABEL_NINJA_ISSUER_PUBLIC_SPKI` on catalog-sync, printjob-sync, command-claim,
+command-complete, pairing-codes and integration-api. Verify that every consumer
+rejects an unsigned or obsolete registration and still accepts existing v1/v2
+credentials. The receipt writer uses a dedicated DM Support service role and
+the two restricted transaction partitions. This service role has no signing
+permission. Recheck the stack's effective roles, the catalog verifier invoke
+permission, and group membership conditions in DEV before enabling the stream.
+
+For a pilot, use the signed managed-enrollment build only on the intended PC.
+Verify the successful managed release receipt, fresh Windows announcement, the
+browser request and the first authenticated sync before assigning any printer.
+Turning off stream consumption stops new issuance. A warehouse or customer login
+and the Windows credential stores require no changes during this rollback.
