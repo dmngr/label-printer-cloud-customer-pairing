@@ -52,11 +52,12 @@
     "deployed_accounts": []
   },
   "devDependencies": {
+    "@aws-sdk/client-kms": "3.1182.0",
+    "@deliverymanager/type_check_lambdas_v3": "1.0.17",
     "@types/aws-lambda": "^8.10.140",
     "@types/node": "^22.7.4",
     "rimraf": "^6.0.1",
-    "typescript": "^5.6.2",
-    "@deliverymanager/type_check_lambdas_v3": "1.0.17"
+    "typescript": "^5.6.2"
   },
   "lambda_ai": {
     "last_runs": {

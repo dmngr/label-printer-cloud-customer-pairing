@@ -1,0 +1,176 @@
+"use strict";
+const crypto = require("node:crypto");
+const table = "DMLabelPrinterCloudEnrollments";
+const hash = data => crypto.createHash("sha256").update(data).digest("hex");
+const id = /^[\w.:-]{1,128}$/;
+const uuid4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const hex = /^[a-f0-9]{64}$/;
+function decode(value, max) {
+  if (typeof value !== "string" || value.length > max || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return;
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.toString("base64") === value) return bytes;
+}
+async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
+  if (!body || Object.keys(body).sort().join(",") !== "challengeId,expiresAt,installationId,keyId,publicKey,signature") return;
+  const { installationId, keyId, challengeId, publicKey, expiresAt, signature } = body;
+  if (
+    !uuid4.test(installationId) ||
+    !hex.test(keyId) ||
+    !hex.test(challengeId) ||
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt <= now + 10 ||
+    expiresAt > now + 305
+  )
+    return;
+  const rsaDer = decode(publicKey, 400),
+    sig = decode(signature, 100);
+  if (!rsaDer || !sig) return;
+  const boundKey = { PartitionKey: "KEY#" + keyId, InstallationId: installationId };
+  const receipt = await db.get(table, boundKey);
+  const der = decode(receipt?.PublicSpki, 150);
+  if (!der || hash(der) !== keyId) return;
+  let rsa;
+  try {
+    const key = crypto.createPublicKey({ key: der, format: "der", type: "spki" });
+    if (
+      key.asymmetricKeyType !== "ec" ||
+      key.asymmetricKeyDetails.namedCurve !== "prime256v1" ||
+      !crypto.verify(
+        "sha256",
+        Buffer.from(["label-ninja/installation-presence/v1", installationId, keyId, challengeId, publicKey, expiresAt].join("\n")),
+        key,
+        sig,
+      )
+    )
+      return;
+    rsa = crypto.createPublicKey({ key: rsaDer, format: "der", type: "spki" });
+    if (
+      rsa.asymmetricKeyType !== "rsa" ||
+      rsa.asymmetricKeyDetails.modulusLength !== 2048 ||
+      !rsa.export({ type: "spki", format: "der" }).equals(rsaDer)
+    )
+      return;
+  } catch {
+    return;
+  }
+  const node = receipt.NodeId,
+    hw = receipt.HardwareUuid;
+  if (typeof node !== "string" || !/^node\/[^/]*\/[A-Za-z0-9@$]{64}$/.test(node) || typeof hw !== "string") return;
+  const claimKey = { IdentityKey: "NODE#" + node };
+  const claim = await db.get("DMKdsManagedDeviceClaims", claimKey);
+  if (!claim || ![claim.store_id, claim.server_id].every(v => typeof v === "string" && id.test(v))) return;
+  const localKey = { store_id: claim.store_id, server_id: claim.server_id };
+  const row = await db.get("localservers", localKey),
+    managed = row?.dm_support_device;
+  if (
+    row?.active !== true ||
+    row.applicationFamily !== "kds" ||
+    typeof row.group !== "string" ||
+    !id.test(row.group) ||
+    !managed ||
+    managed.node_id !== node ||
+    managed.hardware_uuid !== hw ||
+    !uuid4.test(managed.revision) ||
+    typeof row.hostname !== "string" ||
+    !/^[\w.-]{1,63}$/.test(row.hostname)
+  )
+    return;
+  const group = row.group,
+    rev = managed.revision;
+  const owner = hash(JSON.stringify([node, hw, claim.store_id, claim.server_id, rev]));
+  const digest = hash(JSON.stringify(["label-ninja/managed-presence/v1", owner, group, installationId, keyId, challengeId, hash(rsaDer), expiresAt]));
+  const gen = [digest.slice(0, 8), digest.slice(8, 12), digest.slice(12, 16), digest.slice(16, 20), digest.slice(20, 32)].join("-");
+  const offer = {
+    PartitionKey: "OFFER#" + group,
+    InstallationId: installationId,
+    StoreCode: claim.store_id,
+    ServerId: claim.server_id,
+    Generation: gen,
+    ComputerName: row.hostname,
+    SourceKey: owner,
+    ExpiresAt: expiresAt,
+  };
+  const evidence = {
+    ...offer,
+    PartitionKey: "ATTEST#" + group,
+    Revision: rev,
+    HardwareUuid: hw,
+    NodeId: node,
+    PublicKey: rsa.export({ format: "pem", type: "spki" }),
+    ChallengeId: challengeId,
+    ManagedKeyId: keyId,
+  };
+  await db.commit([
+    {
+      ConditionCheck: {
+        TableName: table,
+        Key: { PartitionKey: "NODEKEY#" + node, InstallationId: "ACTIVE" },
+        ConditionExpression: "ManagedKeyId = :key AND ManagedInstallationId = :installation AND HardwareUuid = :hw",
+        ExpressionAttributeValues: { ":key": keyId, ":installation": installationId, ":hw": hw },
+      },
+    },
+    {
+      ConditionCheck: {
+        TableName: "localservers",
+        Key: localKey,
+        ConditionExpression:
+          "#g = :g AND #a = :on AND applicationFamily = :kds AND dm_support_device.revision = :rev AND dm_support_device.node_id = :n AND dm_support_device.hardware_uuid = :u",
+        ExpressionAttributeNames: { "#g": "group", "#a": "active" },
+        ExpressionAttributeValues: { ":g": group, ":on": true, ":kds": "kds", ":rev": rev, ":n": node, ":u": hw },
+      },
+    },
+    {
+      Put: {
+        TableName: table,
+        Item: offer,
+        ConditionExpression:
+          "attribute_not_exists(PartitionKey) OR ExpiresAt <= :now OR (SourceKey = :owner AND (Generation = :gen OR ExpiresAt < :exp))",
+        ExpressionAttributeValues: { ":owner": owner, ":now": now, ":exp": expiresAt, ":gen": gen },
+      },
+    },
+    { Put: { TableName: table, Item: evidence } },
+  ]);
+}
+let store;
+function runtime() {
+  if (store) return store;
+  const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
+  const { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } = require("@aws-sdk/lib-dynamodb");
+  const client = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+  store = {
+    get: async (TableName, Key) => {
+      const projection =
+        TableName === "localservers"
+          ? {
+              ProjectionExpression: "hostname,#g,#a,applicationFamily,dm_support_device",
+              ExpressionAttributeNames: { "#g": "group", "#a": "active" },
+            }
+          : {};
+      return (await client.send(new GetCommand({ TableName, Key, ConsistentRead: true, ...projection }))).Item;
+    },
+    commit: async TransactItems => {
+      try {
+        await client.send(new TransactWriteCommand({ TransactItems }));
+      } catch (e) {
+        if (
+          e.name === "TransactionCanceledException" &&
+          Array.isArray(e.CancellationReasons) &&
+          e.CancellationReasons.some(r => r.Code === "ConditionalCheckFailed") &&
+          e.CancellationReasons.every(r => !r.Code || ["None", "ConditionalCheckFailed"].includes(r.Code))
+        )
+          return;
+        throw e;
+      }
+    },
+  };
+  return store;
+}
+exports.handler = async body => {
+  try {
+    await announce(body, runtime());
+    return { accepted: true };
+  } catch {
+    return { accepted: false };
+  }
+};
+exports.announce = announce;
