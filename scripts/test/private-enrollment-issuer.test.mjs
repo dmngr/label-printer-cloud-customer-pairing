@@ -1,0 +1,119 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createDecipheriv, generateKeyPairSync, privateDecrypt, sign, randomUUID, constants } from "node:crypto";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const { processConsent, handler } = require("../../enrollment-issuer");
+const { verifyCloudDevice } = require("../../dist/lib/cloud-issued-credential");
+const proc = generateKeyPairSync("rsa", { modulusLength: 2048 }),
+  issuer = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const publicKey = issuer.publicKey.export({ format: "der", type: "spki" }).toString("base64");
+
+function setup() {
+  const installationId = randomUUID(),
+    revision = randomUUID(),
+    now = 100000;
+  const target = {
+    InstallationId: installationId,
+    StoreCode: "store-a",
+    ServerId: "kds-2",
+    Generation: randomUUID(),
+    ExpiresAt: now + 60,
+  };
+  /** @type {typeof target & { MembershipHash: string, DispatchedAt?: number }} */
+  const consent = { ...target, MembershipHash: "a".repeat(64) };
+  const offer = { ...target, SourceKey: "b".repeat(64) };
+  const proof = {
+    ManagedKeyId: "e".repeat(64),
+    ...offer,
+    NodeId: "node//" + "A".repeat(64),
+    HardwareUuid: randomUUID(),
+    Revision: revision,
+    ComputerName: "KDS2",
+    ChallengeId: "c".repeat(64),
+    PublicKey: proc.publicKey.export({ format: "pem", type: "spki" }),
+  };
+  /** @type {Map<string, object>} */
+  const rows = new Map();
+  rows.set("CONSENT#group-a", consent);
+  rows.set("OFFER#group-a", offer);
+  rows.set("ATTEST#group-a", proof);
+  const commits = [];
+  const db = {
+    get: async (_, key) => rows.get(key.PartitionKey),
+    commit: async tx => {
+      commits.push(tx);
+      consent.DispatchedAt = now;
+    },
+  };
+  const dispatch = () =>
+    processConsent(
+      "group-a",
+      installationId,
+      db,
+      msg => sign("sha256", msg, issuer.privateKey),
+      () => now,
+    );
+  return { dispatch, consent, offer, proof, commits, installationId, revision };
+}
+test("a single consent delivers only a process-sealed device credential and all final conditions are present", async () => {
+  const f = setup();
+  await f.dispatch();
+  await f.dispatch();
+  assert.equal(f.commits.length, 1);
+  const [member, activeKey, registered, device, offer, attest, consent, mail] = f.commits[0];
+  assert.equal(activeKey.ConditionCheck.ExpressionAttributeValues[":key"], f.proof.ManagedKeyId);
+  assert.equal(member.ConditionCheck.Key.TokenHash, f.consent.MembershipHash);
+  assert.equal(registered.ConditionCheck.ExpressionAttributeValues[":rev"], f.revision);
+  assert.equal(registered.ConditionCheck.ExpressionAttributeValues[":n"], f.proof.NodeId);
+  assert.equal(registered.ConditionCheck.ExpressionAttributeValues[":u"], f.proof.HardwareUuid);
+  assert.equal(device.ConditionCheck.ConditionExpression, "attribute_not_exists(DeviceCode)");
+  assert.match(offer.ConditionCheck.ConditionExpression, /ExpiresAt > :now/);
+  assert.equal(attest.ConditionCheck.ExpressionAttributeValues[":pk"], f.proof.PublicKey);
+  assert.match(consent.Update.ConditionExpression, /attribute_not_exists\(DispatchedAt\)/);
+  assert.equal(mail.Put.Item.InstallationId, f.installationId);
+  assert.equal(mail.Put.ConditionExpression, "attribute_not_exists(PartitionKey)");
+  const envelope = JSON.parse(mail.Put.Item.Envelope);
+  const key = privateDecrypt(
+    { key: proc.privateKey, oaepHash: "sha256", padding: constants.RSA_PKCS1_OAEP_PADDING },
+    Buffer.from(envelope.key, "base64"),
+  );
+  const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(envelope.nonce, "base64"));
+  decipher.setAuthTag(Buffer.from(envelope.tag, "base64"));
+  decipher.setAAD(Buffer.from("label-ninja/enrollment/v1"));
+  const grant = JSON.parse(Buffer.concat([decipher.update(Buffer.from(envelope.ciphertext, "base64")), decipher.final()]).toString("utf8"));
+  assert.equal(grant.challengeId, f.proof.ChallengeId);
+  assert.equal(grant.installationId, f.installationId);
+  assert.equal(grant.deviceCode, "installation-" + f.installationId);
+  assert.equal(JSON.stringify(f.commits).includes(grant.credential), false);
+  assert.equal(
+    (
+      await verifyCloudDevice(grant.credential, publicKey, async () => ({
+        group: { S: "group-a" },
+        active: { BOOL: true },
+        applicationFamily: { S: "kds" },
+        dm_support_device: { M: { revision: { S: f.revision } } },
+      }))
+    ).storeCode,
+    "store-a",
+  );
+});
+test("stale, missing, expired or changed proof cannot deliver", async () => {
+  for (const change of [
+    f => delete f.consent.StoreCode,
+    f => delete f.consent.MembershipHash,
+    f => (f.offer.Generation = randomUUID()),
+    f => (f.proof.SourceKey = "d".repeat(64)),
+    f => (f.proof.ExpiresAt = 99999),
+    f => (f.proof.ServerId = "other"),
+    f => (f.proof.Revision = ""),
+  ]) {
+    const f = setup();
+    change(f);
+    await f.dispatch();
+    assert.equal(f.commits.length, 0);
+  }
+  assert.deepEqual(await handler({ Records: [{ eventSource: "aws:apigateway", eventName: "INSERT" }] }), {
+    batchItemFailures: [],
+  });
+});

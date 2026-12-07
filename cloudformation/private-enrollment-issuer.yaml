@@ -1,0 +1,186 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Private Label Ninja installation credential issuer in the DM account.
+Parameters:
+  EnrollmentStreamArn:
+    Type: String
+    AllowedPattern: 'arn:aws:dynamodb:eu-west-1:787324535455:table/DMLabelPrinterCloudEnrollments/stream/.*'
+  ManagedReceiptRoleName:
+    Type: String
+    Default: ''
+    AllowedValues: ['', 'dm-support-label-install-receipts']
+  ConsumeConsents:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+Conditions:
+  AttachReceiptPolicy: !Not [!Equals [!Ref ManagedReceiptRoleName, '']]
+  ActivateIssuer: !Equals [!Ref ConsumeConsents, 'true']
+Resources:
+  ManagedReceiptPolicy:
+    Type: AWS::IAM::Policy
+    Condition: AttachReceiptPolicy
+    Properties:
+      PolicyName: LabelNinjaPublishManagedPublicKeys
+      Roles: [!Ref ManagedReceiptRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: dynamodb:PutItem
+            Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+            Condition:
+              StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+              'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['KEY#*','NODEKEY#*']}
+  VerifierRegistrationRead:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: LabelNinjaReadCurrentRegistration
+      Roles:
+        - label-printer-cloud-catalog-sync-role
+        - label-printer-cloud-printjob-sync-role
+        - label-printer-cloud-device-command-claim-role
+        - label-printer-cloud-device-command-complete-role
+        - label-printer-cloud-customer-pairing-codes-role
+        - label-printer-cloud-integration-api-role
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: dynamodb:GetItem
+            Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/localservers'
+            Condition:
+              'Null': {'dynamodb:Attributes': 'false'}
+              'ForAllValues:StringEquals':
+                'dynamodb:Attributes': [store_id, server_id, group, active, applicationFamily, dm_support_device]
+  SigningKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Label Ninja first-enrollment signing key
+      KeySpec: ECC_NIST_P256
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+  Verifier:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: label-printer-cloud-private-installation-verifier
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Timeout: 10
+      Handler: index.handler
+      CodeUri: ../enrollment-verifier/
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+              Condition: {'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['KEY#*']}}
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMKdsManagedDeviceClaims'
+              Condition: {'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['NODE#*']}}
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/localservers'
+              Condition:
+                'Null': {'dynamodb:Attributes': 'false'}
+                'ForAllValues:StringEquals':
+                  'dynamodb:Attributes': [store_id, server_id, group, hostname, active, applicationFamily, dm_support_device]
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/localservers'
+              Condition: {StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}}
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['NODEKEY#*']}
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['OFFER#*','ATTEST#*']}
+  Issuer:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: label-printer-cloud-private-enrollment-issuer
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Timeout: 30
+      Handler: index.handler
+      CodeUri: ../enrollment-issuer/
+      Environment:
+        Variables:
+          ISSUER_KEY_ARN: !GetAtt SigningKey.Arn
+          ENROLLMENT_STREAM_ARN: !Ref EnrollmentStreamArn
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: kms:Sign
+              Resource: !GetAtt SigningKey.Arn
+              Condition:
+                StringEquals: {'kms:SigningAlgorithm': ECDSA_SHA_256}
+            - Effect: Allow
+              Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator]
+              Resource: !Ref EnrollmentStreamArn
+            - Effect: Allow
+              Action: dynamodb:ListStreams
+              Resource: '*'
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+              Condition:
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['OFFER#*', 'ATTEST#*', 'CONSENT#*']}
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/localservers'
+                - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudCustomerTokens'
+                - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudDevices'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['ATTEST#*', 'OFFER#*', 'NODEKEY#*']}
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CONSENT#*']}
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['PICKUP#*']}
+  ConsentEvents:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !Ref EnrollmentStreamArn
+      FunctionName: !Ref Issuer
+      StartingPosition: LATEST
+      Enabled: !If [ActivateIssuer, true, false]
+      BatchSize: 10
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT","MODIFY"],"dynamodb":{"Keys":{"PartitionKey":{"S":[{"prefix":"CONSENT#"}]}}}}'
+Outputs:
+  SigningKeyArn: {Value: !GetAtt SigningKey.Arn}

@@ -1,14 +1,16 @@
-// Device credential wire-v1/v2 parity. Canonical writer: catalog-sync. Copy the
+// Device credential wire-v1/v2/v3 parity. Canonical writer: catalog-sync. Copy the
 // files and this gate after review; do not reimplement them in each Lambda.
 // Support's issuer is intentionally JavaScript and shares the public vector.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-const SELF_PIN = "a826c5b0756f91334f9476f725844fc019a32c94fbc8e7574fe991dfe2cfd337";
+const SELF_PIN = "809f2f00a8d6ebfff753e3be765235f62ce08b5258587851d885088ead7d3c3e";
 const PINS = {
+  "src/test/cloud-issued-credential.test.ts": "cd0e3676b64c9620af3e69b1a520b2833616b33677e50063784d7aa374d0c2a5",
+  "src/lib/cloud-issued-credential.ts": "d4ae140e8c020da678493967c57ce2b412c1383443cadb3f6a08e77f9023b8a8",
   "src/lib/device-credential.ts": "3730c9a7b3e7951127f8833a08a1cf775b2d9a35bb9bf6c6f4a61ae801526c2f",
-  "src/lib/shared-bearer-authorizer.ts": "de98ae68b1c80a8fc056329bf611c60ed4cd7521ffb4866477b1605b7578158e",
+  "src/lib/shared-bearer-authorizer.ts": "6f26957e5c6a96198df7104670a1e2342e1ff19ff84cf6daa794eb405b7e7965",
   "src/test/device-credential.test.ts": "42ecb7c532440778b17f5002951b79ed372bf0c8343d487eec69830721c1e748",
   "contracts/device-credential-v1.fixture.json": "4ab73b4bcbef3adc220ea22c112fe51833d32fe2244897c6de0fbbc1799a9e35",
   "src/test/device-credential-migration.test.ts": "3f06e6a50d6986a03c3e9867c861df1ffc729956b9f93b65f98bac88cb26a181",
@@ -38,4 +40,4 @@ for (const [relative, pin] of Object.entries(PINS)) {
   if (consumerName === "dmsupport-api-plugin" && relative.startsWith("src/")) continue;
   check(relative, sha(normalized(path.join(root, relative))), pin);
 }
-console.log("Device credential v1/v2 contract verified for " + consumerName);
+console.log("Device credential contract verified for " + consumerName);
