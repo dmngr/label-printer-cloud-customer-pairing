@@ -117,3 +117,65 @@ test("stale, missing, expired or changed proof cannot deliver", async () => {
     batchItemFailures: [],
   });
 });
+test("workforce dispatch requires both the original group membership and the same store assignment at commit", async () => {
+  const f = setup();
+  const c = f.consent;
+  Object.assign(c, {
+    AuthorityKind: "workforce-v1",
+    GrantScope: "installation",
+    ParentMember: c.MembershipHash,
+    SubjectId: "b".repeat(64),
+    GrantRevision: randomUUID(),
+  });
+  delete c.MembershipHash;
+  await f.dispatch();
+  assert.equal(f.commits.length, 1);
+  const tx = f.commits[0];
+  assert.equal(tx[0].ConditionCheck.Key.TokenHash, c.ParentMember);
+  const assignment = tx[1].ConditionCheck;
+  assert.deepEqual(assignment.Key, { PartitionKey: "TECH#group-a", InstallationId: c.StoreCode + "/" + c.SubjectId });
+  assert.equal(assignment.ExpressionAttributeValues[":r"], c.GrantRevision);
+  assert.equal(assignment.ExpressionAttributeValues[":i"], f.installationId);
+  const write = tx.find(item => item.Update).Update;
+  assert.match(write.ConditionExpression, /GrantRevision = :revision/);
+  assert.match(write.ConditionExpression, /ExpiresAt > :when/);
+  assert.match(write.ConditionExpression, /attribute_not_exists\(MembershipHash\)/);
+});
+test("an unknown, mixed, unowned or expired workforce consent cannot reach dispatch", async () => {
+  for (const diff of [{ AuthorityKind: "other" }, { AuthorityKind: "workforce-v1" }, { ParentMember: "a".repeat(64) }]) {
+    const f = setup();
+    Object.assign(f.consent, diff);
+    await f.dispatch();
+    assert.equal(f.commits.length, 0);
+  }
+  const f = setup();
+  Object.assign(f.consent, {
+    AuthorityKind: "workforce-v1",
+    ParentMember: f.consent.MembershipHash,
+    SubjectId: "b".repeat(64),
+    GrantRevision: randomUUID(),
+    ExpiresAt: 99999,
+  });
+  delete f.consent.MembershipHash;
+  await f.dispatch();
+  assert.equal(f.commits.length, 0);
+});
+
+test("a store-scoped grant is evaluated against the attested store at dispatch", async () => {
+  const f = setup();
+  Object.assign(f.consent, {
+    AuthorityKind: "workforce-v1",
+    GrantScope: "store",
+    ParentMember: f.consent.MembershipHash,
+    SubjectId: "b".repeat(64),
+    GrantRevision: randomUUID(),
+  });
+  delete f.consent.MembershipHash;
+  await f.dispatch();
+  const assignment = f.commits[0][1].ConditionCheck;
+  assert.equal(assignment.ExpressionAttributeValues[":scope"], "store");
+  assert.equal(assignment.ExpressionAttributeValues[":store"], f.consent.StoreCode);
+  assert.match(assignment.ConditionExpression, /StoreCode = :store/);
+  assert.ok(!assignment.ConditionExpression.includes("AllowedInstallation"));
+  assert.equal(f.commits[0].find(x => x.Update).Update.ExpressionAttributeValues[":scope"], "store");
+});
