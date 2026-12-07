@@ -49,12 +49,31 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
   const read = prefix => db.get(TABLE, key(prefix));
   const [consent, offer, proof] = await Promise.all([read("CONSENT"), read("OFFER"), read("ATTEST")]);
   const now = clock();
+  // Workforce consent always references the authenticating group member. The older
+  // issuer ignores this format because it deliberately omits MembershipHash.
+  const workforce = consent?.AuthorityKind === "workforce-v1";
+  const memberHash = workforce ? consent.ParentMember : consent?.MembershipHash;
+  if (workforce) {
+    if (
+      consent.MembershipHash !== undefined ||
+      !["store", "installation"].includes(consent.GrantScope) ||
+      !hex.test(consent.SubjectId) ||
+      !uuid.test(consent.GrantRevision) ||
+      !Number.isSafeInteger(consent.ExpiresAt) ||
+      consent.ExpiresAt <= now
+    )
+      return;
+  } else if (
+    consent &&
+    [consent.AuthorityKind, consent.SubjectId, consent.ParentMember, consent.GrantRevision, consent.GrantScope].some(v => v !== undefined)
+  )
+    return;
   if (
     !consent ||
     consent.DispatchedAt ||
     !offer ||
     !proof ||
-    !hex.test(consent.MembershipHash) ||
+    !hex.test(memberHash) ||
     !generation.test(consent.Generation) ||
     ![consent.StoreCode, consent.ServerId].every(value => typeof value === "string" && identifier.test(value))
   )
@@ -97,14 +116,14 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
   // Only the private function can call KMS Sign. No signed grant leaves this
   // invocation until the final transaction confirms ownership and membership.
   const signature = await sign(Buffer.from(message));
-  const expires = Math.min(offer.ExpiresAt, proof.ExpiresAt, clock() + 120);
+  const expires = Math.min(offer.ExpiresAt, proof.ExpiresAt, workforce ? consent.ExpiresAt : Infinity, clock() + 120);
   if (expires <= clock() + 2) return;
   const envelope = seal(proof, claims, message + "." + Buffer.from(signature).toString("base64url"), expires);
   const target = { ":gen": consent.Generation, ":store": consent.StoreCode, ":server": consent.ServerId };
   const match = "Generation = :gen AND StoreCode = :store AND ServerId = :server";
   const membership = {
     TableName: "DMLabelPrinterCloudCustomerTokens",
-    Key: { TokenHash: consent.MembershipHash },
+    Key: { TokenHash: memberHash },
     ConditionExpression: "contains(StoreIds, :group)",
     ExpressionAttributeValues: { ":group": group },
   };
@@ -131,6 +150,27 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
       .digest("hex");
   await db.commit([
     { ConditionCheck: membership },
+    ...(workforce
+      ? [
+          {
+            ConditionCheck: {
+              TableName: TABLE,
+              Key: { PartitionKey: "TECH#" + group, InstallationId: consent.StoreCode + "/" + consent.SubjectId },
+              ConditionExpression:
+                "GrantScope = :scope AND GrantRevision = :r AND ParentMember = :m AND SubjectId = :s AND StoreCode = :store" +
+                (consent.GrantScope === "installation" ? " AND AllowedInstallation = :i AND ServerId = :server" : ""),
+              ExpressionAttributeValues: {
+                ":r": consent.GrantRevision,
+                ":m": memberHash,
+                ":scope": consent.GrantScope,
+                ...(consent.GrantScope === "installation" && { ":i": installationId, ":server": consent.ServerId }),
+                ":s": consent.SubjectId,
+                ":store": consent.StoreCode,
+              },
+            },
+          },
+        ]
+      : []),
     {
       ConditionCheck: {
         TableName: TABLE,
@@ -180,10 +220,18 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
         TableName: TABLE,
         Key: key("CONSENT"),
         UpdateExpression: "SET DispatchedAt = :when, CredentialId = :id",
-        ConditionExpression: match + " AND MembershipHash = :member AND attribute_not_exists(DispatchedAt) AND ExpiresAt > :when",
+        ConditionExpression:
+          match +
+          (workforce
+            ? " AND AuthorityKind = :kind AND GrantScope = :scope AND ParentMember = :member AND SubjectId = :subject AND GrantRevision = :revision AND attribute_not_exists(MembershipHash)"
+            : " AND MembershipHash = :member AND attribute_not_exists(AuthorityKind)") +
+          " AND attribute_not_exists(DispatchedAt) AND ExpiresAt > :when",
         ExpressionAttributeValues: {
           ...target,
-          ":member": consent.MembershipHash,
+          ":member": memberHash,
+          ...(workforce
+            ? { ":kind": "workforce-v1", ":scope": consent.GrantScope, ":subject": consent.SubjectId, ":revision": consent.GrantRevision }
+            : {}),
           ":when": clock(),
           ":id": claims.credentialId,
         },

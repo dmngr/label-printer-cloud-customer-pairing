@@ -144,3 +144,10 @@ Verify the successful managed release receipt, fresh Windows announcement, the
 browser request and the first authenticated sync before assigning any printer.
 Turning off stream consumption stops new issuance. A warehouse or customer login
 and the Windows credential stores require no changes during this rollback.
+
+
+### Store-scoped technician consent
+
+The customer API can submit a `workforce-v1` consent following corporate sign-in and a store assignment. The private issuer checks the parent group membership, assignment revision, subject and store in the same DynamoDB transaction that publishes the device envelope. A pinned assignment additionally checks the installation and KDS server. The signed installation challenge, current managed KDS registration and device-ownership conditions also apply. The customer API owns grant assignment and withdrawal.
+
+Release the issuer code directory and its restricted `ConditionCheckItem` permission together through the existing private CloudFormation stack, before enabling the customer API's workforce configuration. Preserve existing parameters and stream settings on update. For rollback, disable technician access in the customer API and restore the previous issuer package and policy. Older issuers ignore workforce consent because that consent omits the legacy membership field. Verify enrollment by the device’s first authenticated sync.
