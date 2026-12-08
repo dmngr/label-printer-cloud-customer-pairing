@@ -146,6 +146,22 @@ Resources:
                 'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['OFFER#*', 'ATTEST#*', 'CONSENT#*']}
             - Effect: Allow
               Action: dynamodb:ConditionCheckItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMPanelLabelNinjaOfficeApprovals'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringEquals': {'dynamodb:LeadingKeys': ['DM-SOFT#193624']}
+                'Null': {'dynamodb:LeadingKeys': 'false'}
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/paneldelivery_users'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringEquals':
+                  'dynamodb:LeadingKeys': ['crats']
+                  'dynamodb:Attributes': [group, user_id, store_id, superadmin, pos]
+                'Null': {'dynamodb:LeadingKeys': 'false', 'dynamodb:Attributes': 'false'}
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
               Resource:
                 - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/localservers'
                 - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudCustomerTokens'
