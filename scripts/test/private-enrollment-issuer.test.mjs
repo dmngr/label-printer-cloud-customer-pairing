@@ -9,35 +9,36 @@ const proc = generateKeyPairSync("rsa", { modulusLength: 2048 }),
   issuer = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 const publicKey = issuer.publicKey.export({ format: "der", type: "spki" }).toString("base64");
 
-function setup() {
-  const installationId = randomUUID(),
+function setup(panel = false) {
+  const group = panel ? "crats" : "group-a";
+  const installationId = panel ? "e21d23cf-b9d7-47ad-a8d4-087cc48b71d5" : randomUUID(),
     revision = randomUUID(),
-    now = 100000;
+    now = panel ? 1800000000 : 100000;
   const target = {
     InstallationId: installationId,
-    StoreCode: "store-a",
-    ServerId: "kds-2",
+    StoreCode: panel ? "193624" : "store-a",
+    ServerId: panel ? "kds-crats-aristot-kds2-193624" : "kds-2",
     Generation: randomUUID(),
     ExpiresAt: now + 60,
   };
   /** @type {typeof target & { MembershipHash: string, DispatchedAt?: number }} */
   const consent = { ...target, MembershipHash: "a".repeat(64) };
-  const offer = { ...target, SourceKey: "b".repeat(64) };
+  const offer = { ...target, ...(panel && { ComputerName: "crats-aristot-kds2" }), SourceKey: "b".repeat(64) };
   const proof = {
     ManagedKeyId: "e".repeat(64),
     ...offer,
     NodeId: "node//" + "A".repeat(64),
     HardwareUuid: randomUUID(),
     Revision: revision,
-    ComputerName: "KDS2",
+    ComputerName: panel ? "crats-aristot-kds2" : "KDS2",
     ChallengeId: "c".repeat(64),
     PublicKey: proc.publicKey.export({ format: "pem", type: "spki" }),
   };
   /** @type {Map<string, object>} */
   const rows = new Map();
-  rows.set("CONSENT#group-a", consent);
-  rows.set("OFFER#group-a", offer);
-  rows.set("ATTEST#group-a", proof);
+  rows.set("CONSENT#" + group, consent);
+  rows.set("OFFER#" + group, offer);
+  rows.set("ATTEST#" + group, proof);
   const commits = [];
   const db = {
     get: async (_, key) => rows.get(key.PartitionKey),
@@ -48,7 +49,7 @@ function setup() {
   };
   const dispatch = () =>
     processConsent(
-      "group-a",
+      group,
       installationId,
       db,
       msg => sign("sha256", msg, issuer.privateKey),
@@ -178,4 +179,31 @@ test("a store-scoped grant is evaluated against the attested store at dispatch",
   assert.match(assignment.ConditionExpression, /StoreCode = :store/);
   assert.ok(!assignment.ConditionExpression.includes("AllowedInstallation"));
   assert.equal(f.commits[0].find(x => x.Update).Update.ExpressionAttributeValues[":scope"], "store");
+});
+
+test("Panel consent dispatch atomically requires both the office approval and current store administrator", async () => {
+  const f = setup(true);
+  delete f.consent.MembershipHash;
+  Object.assign(f.consent, { AuthorityKind: "panel-office-v2", PanelRequest: "office2.1800000200." + "b".repeat(64), PanelUserId: "pilot-fixture" });
+  await f.dispatch();
+  assert.equal(f.commits.length, 1);
+  const checks = f.commits[0].map(item => item.ConditionCheck).filter(Boolean);
+  const panel = checks.find(c => c.TableName === "paneldelivery_users"),
+    office = checks.find(c => c.TableName === "DMPanelLabelNinjaOfficeApprovals");
+  assert.deepEqual(panel.Key, { group: "crats", user_id: "pilot-fixture" });
+  assert.match(panel.ConditionExpression, /superadmin=:yes/);
+  assert.match(office.ConditionExpression, /attribute_not_exists\(RevokedAt\)/);
+  assert.equal(office.Key.Office, "DM-SOFT#193624");
+  assert.equal(office.ExpressionAttributeValues[":i"], f.installationId);
+  assert.equal(
+    checks.some(c => c.TableName === "DMLabelPrinterCloudCustomerTokens"),
+    false,
+  );
+  f.consent.StoreCode = "303985";
+  await f.dispatch();
+  assert.equal(f.commits.length, 1);
+  f.consent.StoreCode = "193624";
+  f.consent.ParentMember = "b".repeat(64);
+  await f.dispatch();
+  assert.equal(f.commits.length, 1);
 });

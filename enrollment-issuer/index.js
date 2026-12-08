@@ -43,6 +43,44 @@ function seal(proof, claims, credential, expires) {
   }
 }
 
+const panelTarget = {
+  group: "crats",
+  store: "193624",
+  server: "kds-crats-aristot-kds2-193624",
+  hostname: "crats-aristot-kds2",
+  installation: "e21d23cf-b9d7-47ad-a8d4-087cc48b71d5",
+  office: "DM-SOFT#193624",
+};
+function panelChecks(consent, now) {
+  return [
+    {
+      ConditionCheck: {
+        TableName: "DMPanelLabelNinjaOfficeApprovals",
+        Key: { Office: panelTarget.office, RequestId: consent.PanelRequest },
+        ConditionExpression:
+          "attribute_not_exists(RevokedAt) AND PanelUserId=:user AND SessionUntil=:expiry AND SessionUntil>:now AND StoreCode=:store AND GroupId=:g AND ServerId=:server AND InstallationId=:i",
+        ExpressionAttributeValues: {
+          ":user": consent.PanelUserId,
+          ":expiry": consent.ExpiresAt,
+          ":now": now,
+          ":store": panelTarget.store,
+          ":g": panelTarget.group,
+          ":server": panelTarget.server,
+          ":i": panelTarget.installation,
+        },
+      },
+    },
+    {
+      ConditionCheck: {
+        TableName: "paneldelivery_users",
+        Key: { group: panelTarget.group, user_id: consent.PanelUserId },
+        ConditionExpression: "store_id=:store AND superadmin=:yes AND (attribute_not_exists(pos) OR pos=:no)",
+        ExpressionAttributeValues: { ":store": panelTarget.store, ":yes": true, ":no": false },
+      },
+    },
+  ];
+}
+
 async function processConsent(group, installationId, db, sign, clock = seconds) {
   if (typeof group !== "string" || !identifier.test(group) || typeof installationId !== "string" || !uuid.test(installationId)) return;
   const key = prefix => ({ PartitionKey: prefix + "#" + group, InstallationId: installationId });
@@ -53,8 +91,31 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
   // issuer ignores this format because it deliberately omits MembershipHash.
   const workforce = consent?.AuthorityKind === "workforce-v1";
   const memberHash = workforce ? consent.ParentMember : consent?.MembershipHash;
-  if (workforce) {
+  const panel = consent?.AuthorityKind === "panel-office-v2";
+  if (panel) {
+    const m = typeof consent.PanelRequest === "string" && /^office2\.([1-9][0-9]{9})\.[a-f0-9]{64}$/.exec(consent.PanelRequest);
     if (
+      !m ||
+      group !== panelTarget.group ||
+      installationId !== panelTarget.installation ||
+      consent.StoreCode !== panelTarget.store ||
+      consent.ServerId !== panelTarget.server ||
+      typeof proof?.ComputerName !== "string" ||
+      proof.ComputerName.toLowerCase() !== panelTarget.hostname ||
+      typeof offer?.ComputerName !== "string" ||
+      offer.ComputerName.toLowerCase() !== panelTarget.hostname ||
+      typeof consent.PanelUserId !== "string" ||
+      !consent.PanelUserId ||
+      !Number.isSafeInteger(consent.ExpiresAt) ||
+      consent.ExpiresAt <= now ||
+      consent.ExpiresAt > +m[1] + 900 ||
+      [consent.MembershipHash, consent.GrantScope, consent.ParentMember, consent.SubjectId, consent.GrantRevision].some(v => v !== undefined)
+    )
+      return;
+  } else if (workforce) {
+    if (
+      consent.PanelRequest !== undefined ||
+      consent.PanelUserId !== undefined ||
       consent.MembershipHash !== undefined ||
       !["store", "installation"].includes(consent.GrantScope) ||
       !hex.test(consent.SubjectId) ||
@@ -65,7 +126,15 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
       return;
   } else if (
     consent &&
-    [consent.AuthorityKind, consent.SubjectId, consent.ParentMember, consent.GrantRevision, consent.GrantScope].some(v => v !== undefined)
+    [
+      consent.AuthorityKind,
+      consent.SubjectId,
+      consent.ParentMember,
+      consent.GrantRevision,
+      consent.GrantScope,
+      consent.PanelRequest,
+      consent.PanelUserId,
+    ].some(v => v !== undefined)
   )
     return;
   if (
@@ -73,7 +142,7 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
     consent.DispatchedAt ||
     !offer ||
     !proof ||
-    !hex.test(memberHash) ||
+    (!panel && !hex.test(memberHash)) ||
     !generation.test(consent.Generation) ||
     ![consent.StoreCode, consent.ServerId].every(value => typeof value === "string" && identifier.test(value))
   )
@@ -116,7 +185,7 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
   // Only the private function can call KMS Sign. No signed grant leaves this
   // invocation until the final transaction confirms ownership and membership.
   const signature = await sign(Buffer.from(message));
-  const expires = Math.min(offer.ExpiresAt, proof.ExpiresAt, workforce ? consent.ExpiresAt : Infinity, clock() + 120);
+  const expires = Math.min(offer.ExpiresAt, proof.ExpiresAt, workforce || panel ? consent.ExpiresAt : Infinity, clock() + 120);
   if (expires <= clock() + 2) return;
   const envelope = seal(proof, claims, message + "." + Buffer.from(signature).toString("base64url"), expires);
   const target = { ":gen": consent.Generation, ":store": consent.StoreCode, ":server": consent.ServerId };
@@ -149,7 +218,7 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
       .update("label-ninja/pickup/v1:" + proof.ChallengeId)
       .digest("hex");
   await db.commit([
-    { ConditionCheck: membership },
+    ...(panel ? panelChecks(consent, clock()) : [{ ConditionCheck: membership }]),
     ...(workforce
       ? [
           {
@@ -222,13 +291,17 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
         UpdateExpression: "SET DispatchedAt = :when, CredentialId = :id",
         ConditionExpression:
           match +
-          (workforce
-            ? " AND AuthorityKind = :kind AND GrantScope = :scope AND ParentMember = :member AND SubjectId = :subject AND GrantRevision = :revision AND attribute_not_exists(MembershipHash)"
-            : " AND MembershipHash = :member AND attribute_not_exists(AuthorityKind)") +
+          (panel
+            ? " AND AuthorityKind = :kind AND PanelRequest = :request AND PanelUserId = :user AND ExpiresAt = :expiry AND attribute_not_exists(MembershipHash) AND attribute_not_exists(ParentMember)"
+            : workforce
+              ? " AND AuthorityKind = :kind AND GrantScope = :scope AND ParentMember = :member AND SubjectId = :subject AND GrantRevision = :revision AND attribute_not_exists(MembershipHash)"
+              : " AND MembershipHash = :member AND attribute_not_exists(AuthorityKind)") +
           " AND attribute_not_exists(DispatchedAt) AND ExpiresAt > :when",
         ExpressionAttributeValues: {
           ...target,
-          ":member": memberHash,
+          ...(panel
+            ? { ":kind": "panel-office-v2", ":request": consent.PanelRequest, ":user": consent.PanelUserId, ":expiry": consent.ExpiresAt }
+            : { ":member": memberHash }),
           ...(workforce
             ? { ":kind": "workforce-v1", ":scope": consent.GrantScope, ":subject": consent.SubjectId, ":revision": consent.GrantRevision }
             : {}),
