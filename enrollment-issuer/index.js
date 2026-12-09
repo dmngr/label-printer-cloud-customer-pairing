@@ -74,18 +74,18 @@ function panelChecks(consent, now) {
   ];
 }
 
-function panelRoleCheck(consent) {
+function panelRoleCheck(consent, target = panelTarget) {
   return {
     ConditionCheck: {
       TableName: "paneldelivery_users",
-      Key: { group: panelTarget.group, user_id: consent.PanelUserId },
+      Key: { group: target.group, user_id: consent.PanelUserId },
       ConditionExpression: "store_id=:store AND superadmin=:yes AND (attribute_not_exists(pos) OR pos=:no)",
-      ExpressionAttributeValues: { ":store": panelTarget.store, ":yes": true, ":no": false },
+      ExpressionAttributeValues: { ":store": target.store, ":yes": true, ":no": false },
     },
   };
 }
 
-function storePanelChecks(consent, now) {
+function storePanelChecks(consent, now, target) {
   return [
     {
       ConditionCheck: {
@@ -97,15 +97,15 @@ function storePanelChecks(consent, now) {
         ExpressionAttributeValues: {
           ":yes": true,
           ":sys": "dm-panel-kds-tp61myc63b",
-          ":g": panelTarget.group,
-          ":stores": [panelTarget.store],
-          ":scope": "commission:kds:" + panelTarget.installation,
+          ":g": target.group,
+          ":stores": [target.store],
+          ":scope": consent.AuthorityKind === "panel-chain-v1" ? consent.CommissionScope : "commission:kds:" + target.installation,
           ":rev": consent.GrantRevision,
           ":now": new Date(now * 1000).toISOString().slice(0, 19) + "Z",
         },
       },
     },
-    panelRoleCheck(consent),
+    panelRoleCheck(consent, target),
   ];
 }
 
@@ -113,13 +113,18 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
   if (typeof group !== "string" || !identifier.test(group) || typeof installationId !== "string" || !uuid.test(installationId)) return;
   const key = prefix => ({ PartitionKey: prefix + "#" + group, InstallationId: installationId });
   const read = prefix => db.get(TABLE, key(prefix));
-  const [consent, offer, proof] = await Promise.all([read("CONSENT"), read("OFFER"), read("ATTEST")]);
+  const consent = await read("CONSENT");
+  if (!consent || consent.DispatchedAt) return;
+  const chain = consent.AuthorityKind === "panel-chain-v1";
+  if (chain && !["commission:unassigned", "commission:unassigned:" + installationId].includes(consent.CommissionScope)) return;
+  const [offer, proof] = await Promise.all([read(chain ? "UNASSIGNED" : "OFFER"), read(chain ? "CHAIN-ATTEST" : "ATTEST")]);
   const now = clock();
   // Workforce consent always references the authenticating group member. The older
   // issuer ignores this format because it deliberately omits MembershipHash.
   const workforce = consent?.AuthorityKind === "workforce-v1";
   const memberHash = workforce ? consent.ParentMember : consent?.MembershipHash;
-  const storePanel = consent?.AuthorityKind === "panel-store-v1";
+  const inventoryPanel = chain || consent?.AuthorityKind === "panel-inventory-v1";
+  const storePanel = inventoryPanel || consent?.AuthorityKind === "panel-store-v1";
   const panel = storePanel || consent?.AuthorityKind === "panel-office-v2";
   if (panel) {
     const m = typeof consent.PanelRequest === "string" && /^office2\.([1-9][0-9]{9})\.[a-f0-9]{64}$/.exec(consent.PanelRequest);
@@ -133,14 +138,15 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
           consent.RequestedAt > now ||
           consent.ExpiresAt > consent.RequestedAt + 120
         : !m || consent.ExpiresAt > +m[1] + 900 || consent.IntegrationHash !== undefined || consent.GrantRevision !== undefined) ||
-      group !== panelTarget.group ||
-      installationId !== panelTarget.installation ||
-      consent.StoreCode !== panelTarget.store ||
-      consent.ServerId !== panelTarget.server ||
+      (!inventoryPanel &&
+        (group !== panelTarget.group ||
+          installationId !== panelTarget.installation ||
+          consent.StoreCode !== panelTarget.store ||
+          consent.ServerId !== panelTarget.server ||
+          proof?.ComputerName?.toLowerCase() !== panelTarget.hostname ||
+          offer?.ComputerName?.toLowerCase() !== panelTarget.hostname)) ||
       typeof proof?.ComputerName !== "string" ||
-      proof.ComputerName.toLowerCase() !== panelTarget.hostname ||
-      typeof offer?.ComputerName !== "string" ||
-      offer.ComputerName.toLowerCase() !== panelTarget.hostname ||
+      proof.ComputerName !== offer?.ComputerName ||
       typeof consent.PanelUserId !== "string" ||
       !consent.PanelUserId ||
       !Number.isSafeInteger(consent.ExpiresAt) ||
@@ -188,7 +194,7 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
     ![offer, proof].every(
       row =>
         row.Generation === consent.Generation &&
-        row.StoreCode === consent.StoreCode &&
+        (chain ? row.StoreCode === undefined && row.ServerId === "label-ninja:" + installationId : row.StoreCode === consent.StoreCode) &&
         row.ServerId === consent.ServerId &&
         row.InstallationId === installationId &&
         Number.isSafeInteger(row.ExpiresAt) &&
@@ -199,7 +205,7 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
     !hex.test(proof.SourceKey) ||
     !hex.test(proof.ManagedKeyId) ||
     !hex.test(proof.ChallengeId) ||
-    !uuid.test(proof.Revision) ||
+    (!chain && !uuid.test(proof.Revision)) ||
     typeof proof.PublicKey !== "string" ||
     proof.PublicKey.length > 1024 ||
     !/^node\/[^/]*\/[A-Za-z0-9@$]{64}$/.test(proof.NodeId) ||
@@ -208,12 +214,14 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
     !/^[\w.-]{1,63}$/.test(proof.ComputerName)
   )
     return;
+  if (chain && !(await db.confirmChain(group, installationId, consent.Generation))) return;
   const claims = {
     version: 3,
     group,
     storeCode: consent.StoreCode,
     serverId: consent.ServerId,
-    revision: proof.Revision,
+    revision: chain ? crypto.randomUUID() : proof.Revision,
+    ...(chain && { registration: "label-ninja" }),
     installationId,
     deviceCode: "installation-" + installationId,
     credentialId: crypto.randomUUID(),
@@ -227,6 +235,8 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
   const envelope = seal(proof, claims, message + "." + Buffer.from(signature).toString("base64url"), expires);
   const target = { ":gen": consent.Generation, ":store": consent.StoreCode, ":server": consent.ServerId };
   const match = "Generation = :gen AND StoreCode = :store AND ServerId = :server";
+  const proofMatch = chain ? "Generation=:gen AND attribute_not_exists(StoreCode) AND ServerId=:server" : match;
+  const proofTarget = chain ? { ":gen": consent.Generation, ":server": consent.ServerId } : target;
   const membership = {
     TableName: "DMLabelPrinterCloudCustomerTokens",
     Key: { TokenHash: memberHash },
@@ -255,7 +265,11 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
       .update("label-ninja/pickup/v1:" + proof.ChallengeId)
       .digest("hex");
   await db.commit([
-    ...(storePanel ? storePanelChecks(consent, clock()) : panel ? panelChecks(consent, clock()) : [{ ConditionCheck: membership }]),
+    ...(storePanel
+      ? storePanelChecks(consent, clock(), { group, store: consent.StoreCode, installation: installationId })
+      : panel
+        ? panelChecks(consent, clock())
+        : [{ ConditionCheck: membership }]),
     ...(workforce
       ? [
           {
@@ -285,7 +299,35 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
         ExpressionAttributeValues: { ":key": proof.ManagedKeyId, ":id": installationId, ":hw": proof.HardwareUuid },
       },
     },
-    { ConditionCheck: registered },
+    ...(chain
+      ? [
+          {
+            ConditionCheck: {
+              TableName: "DMKdsManagedDeviceClaims",
+              Key: { IdentityKey: "NODE#" + proof.NodeId },
+              ConditionExpression: "attribute_not_exists(IdentityKey)",
+            },
+          },
+          {
+            Put: {
+              TableName: TABLE,
+              Item: {
+                PartitionKey: "LABEL-ALLOCATION#" + installationId,
+                InstallationId: "ACTIVE",
+                GroupId: group,
+                StoreCode: consent.StoreCode,
+                Revision: claims.revision,
+                Enabled: true,
+                ManagedKeyId: proof.ManagedKeyId,
+                NodeId: proof.NodeId,
+                GrantedBy: consent.PanelUserId,
+                CreatedAt: clock(),
+              },
+              ConditionExpression: "attribute_not_exists(PartitionKey)",
+            },
+          },
+        ]
+      : [{ ConditionCheck: registered }]),
     {
       ConditionCheck: {
         TableName: "DMLabelPrinterCloudDevices",
@@ -296,22 +338,23 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
     {
       ConditionCheck: {
         TableName: TABLE,
-        Key: key("OFFER"),
-        ConditionExpression: match + " AND ExpiresAt > :now AND SourceKey = :owner",
-        ExpressionAttributeValues: { ...target, ":now": clock(), ":owner": offer.SourceKey },
+        Key: key(chain ? "UNASSIGNED" : "OFFER"),
+        ConditionExpression: proofMatch + " AND ExpiresAt > :now AND SourceKey = :owner",
+        ExpressionAttributeValues: { ...proofTarget, ":now": clock(), ":owner": offer.SourceKey },
       },
     },
     {
       ConditionCheck: {
         TableName: TABLE,
-        Key: key("ATTEST"),
+        Key: key(chain ? "CHAIN-ATTEST" : "ATTEST"),
         ConditionExpression:
-          match +
-          " AND ExpiresAt > :now AND Revision = :rev AND ChallengeId = :c AND PublicKey = :pk AND ManagedKeyId = :keyId AND NodeId = :node AND HardwareUuid = :hw AND SourceKey = :owner",
+          proofMatch +
+          (chain ? "" : " AND Revision = :rev") +
+          " AND ExpiresAt > :now AND ChallengeId = :c AND PublicKey = :pk AND ManagedKeyId = :keyId AND NodeId = :node AND HardwareUuid = :hw AND SourceKey = :owner",
         ExpressionAttributeValues: {
-          ...target,
+          ...proofTarget,
           ":now": clock(),
-          ":rev": proof.Revision,
+          ...(!chain && { ":rev": proof.Revision }),
           ":c": proof.ChallengeId,
           ":pk": proof.PublicKey,
           ":keyId": proof.ManagedKeyId,
@@ -335,12 +378,13 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
               : workforce
                 ? " AND AuthorityKind = :kind AND GrantScope = :scope AND ParentMember = :member AND SubjectId = :subject AND GrantRevision = :revision AND attribute_not_exists(MembershipHash)"
                 : " AND MembershipHash = :member AND attribute_not_exists(AuthorityKind)") +
+          (chain ? " AND CommissionScope=:commission" : "") +
           " AND attribute_not_exists(DispatchedAt) AND ExpiresAt > :when",
         ExpressionAttributeValues: {
           ...target,
           ...(storePanel
             ? {
-                ":kind": "panel-store-v1",
+                ":kind": consent.AuthorityKind,
                 ":hash": consent.IntegrationHash,
                 ":rev": consent.GrantRevision,
                 ":user": consent.PanelUserId,
@@ -352,6 +396,7 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
           ...(workforce
             ? { ":kind": "workforce-v1", ":scope": consent.GrantScope, ":subject": consent.SubjectId, ":revision": consent.GrantRevision }
             : {}),
+          ...(chain && { ":commission": consent.CommissionScope }),
           ":when": clock(),
           ":id": claims.credentialId,
         },
@@ -384,6 +429,17 @@ function runtime() {
   if (!/^arn:aws:kms:eu-west-1:787324535455:key\/[a-f0-9-]{36}$/.test(arn || "")) throw new Error("issuer_configuration");
   deps = {
     db: {
+      confirmChain: async (group, installationId, generation) => {
+        const { LambdaClient, InvokeCommand } = require("@aws-sdk/client-lambda");
+        const response = await new LambdaClient({}).send(
+          new InvokeCommand({
+            FunctionName: "label-printer-cloud-private-installation-verifier",
+            Payload: Buffer.from(JSON.stringify({ operation: "confirm-managed-chain", group, installationId, generation })),
+          }),
+        );
+        if (response.FunctionError || !response.Payload) throw new Error("managed_verifier_unavailable");
+        return JSON.parse(Buffer.from(response.Payload).toString()).confirmed === true;
+      },
       get: async (TableName, Key) => (await db.send(new GetCommand({ TableName, Key, ConsistentRead: true }))).Item,
       commit: async TransactItems => {
         try {

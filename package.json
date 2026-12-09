@@ -53,6 +53,7 @@
   },
   "devDependencies": {
     "@aws-sdk/client-kms": "3.1182.0",
+    "@aws-sdk/client-ssm": "3.1182.0",
     "@deliverymanager/type_check_lambdas_v3": "1.0.17",
     "@types/aws-lambda": "^8.10.140",
     "@types/node": "^22.7.4",

@@ -58,6 +58,28 @@ test("a managed installation advertises a fresh signed process key, receives one
   assert.equal(offer.ServerId, "server-2");
   assert.equal(offer.ChallengeId, undefined);
   assert.equal(offer.PublicKey, undefined);
+  const localIps = ["192.168.1.12", "fd00::12"];
+  const v2 = [
+    "label-ninja/installation-presence/v2",
+    installationId,
+    keyId,
+    body.challengeId,
+    body.publicKey,
+    body.expiresAt,
+    "test-pc",
+    localIps.join(","),
+  ].join("\n");
+  const presence = {
+    ...body,
+    hostname: "test-pc",
+    observedIp: "203.0.113.20",
+    localIps,
+    signature: sign("sha256", Buffer.from(v2), managed.privateKey).toString("base64"),
+  };
+  assert.equal(await announce({ ...presence, localIps: ["192.168.1.15"] }, db, now), "bad_signature");
+  assert.equal(await announce(presence, db, now, installationId), "accepted");
+  assert.deepEqual(rows.get("OFFER#group").LocalIps, localIps);
+  assert.equal(rows.get("OFFER#group").ExternalIp, "203.0.113.20");
   rows.set("CONSENT#group", { ...offer, MembershipHash: "a".repeat(64), ExpiresAt: now + 600 });
   let signed;
   await processConsent(
@@ -71,13 +93,104 @@ test("a managed installation advertises a fresh signed process key, receives one
     },
     () => now,
   );
-  assert.equal(writes.length, 2);
-  assert.equal(writes[1].at(-1).Put.Item.InstallationId, installationId);
+  assert.equal(writes.length, 3);
+  assert.equal(writes[2].at(-1).Put.Item.InstallationId, installationId);
   const valid = await verifyCloudDevice(signed, b64(issuer.publicKey), async () => ({
     group: { S: "group" },
     active: { BOOL: true },
     applicationFamily: { S: "kds" },
     dm_support_device: { M: { revision: { S: revision } } },
   }));
+  const unassigned = {
+    ...db,
+    confirmedChain: async () => "group",
+    get: async (table, key) => (table === "DMKdsManagedDeviceClaims" ? undefined : db.get(table, key)),
+  };
+  assert.equal(await announce(presence, unassigned, now, randomUUID()), "no_device_claim");
+  assert.equal(await announce(presence, unassigned, now, installationId), "accepted");
+  assert.equal(await announce(presence, { ...unassigned, confirmedChain: async () => undefined }, now, installationId), "no_device_claim");
+  const pending = rows.get("UNASSIGNED#group");
+  assert.equal(pending.ComputerName, "test-pc");
+  assert.equal(pending.ExpiresAt, presence.expiresAt);
+  assert.deepEqual(pending.LocalIps, localIps);
+  assert.equal(pending.StoreCode, undefined);
+  assert.equal(pending.PublicKey, undefined);
+  assert.equal(writes.at(-1).filter(op => op.Put).length, 2);
+  const { confirmCandidate } = require("../../enrollment-verifier");
+  const check = { operation: "confirm-managed-chain", installationId, generation: pending.Generation, group: "group" };
+  const registry = {
+    ...unassigned,
+    get: async (t, k) =>
+      k.PartitionKey === "NODEKEY#" + node
+        ? { ManagedInstallationId: installationId, ManagedKeyId: keyId, HardwareUuid: hardware }
+        : unassigned.get(t, k),
+  };
+  assert.equal(await confirmCandidate(check, registry, now), true);
+  assert.equal(await confirmCandidate({ ...check, group: "other" }, registry, now), false);
+  assert.equal(await confirmCandidate(check, { ...registry, confirmedChain: async () => "different" }, now), false);
+  assert.equal(await confirmCandidate(check, registry, now + 120), false);
+  rows.set("CONSENT#group", {
+    InstallationId: installationId,
+    Generation: pending.Generation,
+    StoreCode: "193624",
+    ServerId: pending.ServerId,
+    AuthorityKind: "panel-chain-v1",
+    CommissionScope: "commission:unassigned:" + installationId,
+    GrantRevision: 1,
+    IntegrationHash: "a".repeat(64),
+    PanelUserId: "account",
+    RequestedAt: now,
+    ExpiresAt: now + 90,
+  });
+  let confirmed = false;
+  const dispatch = async () =>
+    processConsent(
+      "group",
+      installationId,
+      { ...registry, confirmChain: async () => confirmed },
+      msg => sign("sha256", msg, issuer.privateKey),
+      () => now,
+    );
+  const before = writes.length;
+  await dispatch();
+  assert.equal(writes.length, before);
+  confirmed = true;
+  await dispatch();
+  assert.equal(writes.length, before + 1);
+  const tx = writes.at(-1),
+    binding = tx.find(op => op.Put?.Item.PartitionKey === "LABEL-ALLOCATION#" + installationId);
+  assert.equal(binding.Put.Item.StoreCode, "193624");
+  assert.equal(binding.Put.Item.GroupId, "group");
+  assert.equal(binding.Put.ConditionExpression, "attribute_not_exists(PartitionKey)");
+  assert.ok(tx.find(op => op.ConditionCheck?.TableName === "DMKdsManagedDeviceClaims"));
+  assert.equal(
+    tx.find(op => op.ConditionCheck?.TableName === "DMLabelPrinterCloudSystemsGrants").ConditionCheck.ExpressionAttributeValues[":scope"],
+    "commission:unassigned:" + installationId,
+  );
+  assert.ok(tx.find(op => op.Put?.Item.Envelope));
   assert.equal(valid.storeCode, "store");
+});
+
+test("the chain reader binds both hardware identifiers to the management server response", async () => {
+  const { confirmedChain } = require("../../enrollment-verifier/support-chain");
+  const node = "node//" + "A".repeat(64),
+    hardware = randomUUID();
+  const answer = { nodeId: node, hardwareUuid: hardware, confirmedGroup: "crats" };
+  const lookup = (reply, status = 200) =>
+    confirmedChain(
+      node,
+      hardware,
+      async () => "fixture",
+      async (url, options) => {
+        assert.equal(new URL(String(url)).hostname, "dmsupport.gr");
+        assert.equal(options.redirect, "error");
+        return Response.json(reply, { status });
+      },
+    );
+  assert.equal(await lookup(answer), "crats");
+  assert.equal(await lookup({ ...answer, nodeId: "node//" + "B".repeat(64) }), undefined);
+  assert.equal(await lookup({ ...answer, hardwareUuid: randomUUID() }), undefined);
+  assert.equal(await lookup({ ...answer, confirmedGroup: "other/crats" }), undefined);
+  assert.equal(await lookup({}, 409), undefined);
+  await assert.rejects(lookup({}, 503), /managed_inventory_unavailable/);
 });

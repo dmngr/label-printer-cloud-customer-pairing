@@ -256,3 +256,23 @@ test("store Panel dispatch is fenced by the independent integration revision, li
   await x.dispatch();
   assert.equal(x.commits.length, 0);
 });
+
+test("an inventory pairing binds the selected installation, store, principal and independent product scope at issuance", async () => {
+  const f = setup();
+  delete f.consent.MembershipHash;
+  Object.assign(f.consent, {
+    AuthorityKind: "panel-inventory-v1",
+    PanelUserId: "store-admin",
+    IntegrationHash: "f".repeat(64),
+    GrantRevision: 7,
+    RequestedAt: 100000,
+    ExpiresAt: 100090,
+  });
+  f.offer.ComputerName = f.proof.ComputerName;
+  await f.dispatch();
+  assert.equal(f.commits.length, 1);
+  const grant = f.commits[0].map(x => x.ConditionCheck).find(x => x?.TableName === "DMLabelPrinterCloudSystemsGrants");
+  assert.equal(grant.ExpressionAttributeValues[":scope"], "commission:kds:" + f.installationId);
+  assert.deepEqual(grant.ExpressionAttributeValues[":stores"], [f.consent.StoreCode]);
+  assert.equal(f.commits[0].find(x => x.Update).Update.ExpressionAttributeValues[":kind"], "panel-inventory-v1");
+});

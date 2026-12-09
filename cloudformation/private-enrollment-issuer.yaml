@@ -9,6 +9,11 @@ Parameters:
     Type: String
     Default: ''
     AllowedValues: ['', 'dm-support-label-install-receipts']
+  InventoryInstallation:
+    Type: String
+    Default: ''
+    Description: Empty disables inventory collection. Use one installation UUID for a pilot.
+    AllowedPattern: '^$|^managed-fleet$|^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
   ConsumeConsents:
     Type: String
     AllowedValues: ['true', 'false']
@@ -53,6 +58,13 @@ Resources:
               'Null': {'dynamodb:Attributes': 'false'}
               'ForAllValues:StringEquals':
                 'dynamodb:Attributes': [store_id, server_id, group, active, applicationFamily, dm_support_device]
+          - Effect: Allow
+            Action: dynamodb:GetItem
+            Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+            Condition:
+              'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['LABEL-ALLOCATION#*']}
+              'ForAllValues:StringEquals': {'dynamodb:Attributes': [PartitionKey, InstallationId, GroupId, StoreCode, Revision, Enabled]}
+              'Null': {'dynamodb:Attributes': 'false'}
   SigningKey:
     Type: AWS::KMS::Key
     DeletionPolicy: Retain
@@ -78,17 +90,35 @@ Resources:
       Timeout: 10
       Handler: index.handler
       CodeUri: ../enrollment-verifier/
+      Environment:
+        Variables:
+          PANEL_INVENTORY_INSTALLATION: !Ref InventoryInstallation
       Policies:
         - Version: '2012-10-17'
           Statement:
             - Effect: Allow
               Action: [dynamodb:GetItem]
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
-              Condition: {'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['KEY#*']}}
+              Condition: {'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['KEY#*','NODEKEY#*','UNASSIGNED#*','LABEL-ALLOCATION#*']}}
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dm/kds/registration/dm-support-inventory-read-key'
             - Effect: Allow
               Action: [dynamodb:GetItem]
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMKdsManagedDeviceClaims'
               Condition: {'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['NODE#*']}}
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMKdsManagedDeviceClaims'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['NODE#*']}
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudDevices'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['installation-*']}
             - Effect: Allow
               Action: dynamodb:GetItem
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/localservers'
@@ -105,13 +135,13 @@ Resources:
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
               Condition:
                 StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
-                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['NODEKEY#*']}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['NODEKEY#*','LABEL-ALLOCATION#*']}
             - Effect: Allow
               Action: dynamodb:PutItem
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
               Condition:
                 StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
-                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['OFFER#*','ATTEST#*']}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['OFFER#*','ATTEST#*','UNASSIGNED#*','CHAIN-ATTEST#*']}
   Issuer:
     Type: AWS::Serverless::Function
     Properties:
@@ -129,6 +159,15 @@ Resources:
         - Version: '2012-10-17'
           Statement:
             - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt Verifier.Arn
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMKdsManagedDeviceClaims'
+              Condition:
+                StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['NODE#*']}
+            - Effect: Allow
               Action: kms:Sign
               Resource: !GetAtt SigningKey.Arn
               Condition:
@@ -143,7 +182,7 @@ Resources:
               Action: [dynamodb:GetItem]
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
               Condition:
-                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['OFFER#*', 'ATTEST#*', 'CONSENT#*']}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['OFFER#*', 'ATTEST#*', 'CONSENT#*','UNASSIGNED#*','CHAIN-ATTEST#*']}
             - Effect: Allow
               Action: dynamodb:ConditionCheckItem
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudSystemsGrants'
@@ -180,7 +219,7 @@ Resources:
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
               Condition:
                 StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
-                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['ATTEST#*', 'OFFER#*', 'NODEKEY#*', 'TECH#*']}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['ATTEST#*', 'OFFER#*','UNASSIGNED#*','CHAIN-ATTEST#*', 'NODEKEY#*', 'TECH#*']}
             - Effect: Allow
               Action: dynamodb:UpdateItem
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
@@ -192,7 +231,7 @@ Resources:
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
               Condition:
                 StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
-                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['PICKUP#*']}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['PICKUP#*','LABEL-ALLOCATION#*']}
   ConsentEvents:
     Type: AWS::Lambda::EventSourceMapping
     Properties:

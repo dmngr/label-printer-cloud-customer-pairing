@@ -3,6 +3,7 @@ import { createPublicKey, verify } from "node:crypto";
 export const CLOUD_DEVICE_PREFIX = "ln-device-v3.";
 export interface CloudDevice {
   version: 3;
+  registration?: "label-ninja";
   group: string;
   storeCode: string;
   serverId: string;
@@ -16,8 +17,13 @@ const id = /^[A-Za-z0-9_.:-]{1,128}$/;
 export function validCloudDevice(input: unknown): input is CloudDevice {
   if (!input || typeof input !== "object") return false;
   const row = input as Record<string, unknown>;
+  const isLabel = row.registration === "label-ninja";
+  const fields = isLabel
+    ? "credentialId,deviceCode,group,installationId,registration,revision,serverId,storeCode,version"
+    : "credentialId,deviceCode,group,installationId,revision,serverId,storeCode,version";
   return (
-    Object.keys(row).sort().join(",") === "credentialId,deviceCode,group,installationId,revision,serverId,storeCode,version" &&
+    Object.keys(row).sort().join(",") === fields &&
+    (!isLabel || row.serverId === "label-ninja:" + row.installationId) &&
     row.version === 3 &&
     [row.installationId, row.credentialId, row.revision].every(value => typeof value === "string" && uuid.test(value)) &&
     [row.group, row.serverId, row.storeCode].every(value => typeof value === "string" && id.test(value)) &&
@@ -47,6 +53,10 @@ export function readCloudCredential(token: string, publicSpki: string | undefine
 }
 
 interface Registration {
+  Enabled?: { BOOL?: boolean };
+  Revision?: { S?: string };
+  StoreCode?: { S?: string };
+  GroupId?: { S?: string };
   group?: { S?: string };
   active?: { BOOL?: boolean };
   applicationFamily?: { S?: string };
@@ -65,11 +75,19 @@ async function readRegistration(claims: CloudDevice): Promise<Registration | und
   }
   const reply = await dynamo.client.send(
     new dynamo.sdk.GetItemCommand({
-      TableName: "localservers",
-      Key: { store_id: { S: claims.storeCode }, server_id: { S: claims.serverId } },
+      ...(claims.registration === "label-ninja"
+        ? {
+            TableName: "DMLabelPrinterCloudEnrollments",
+            Key: { PartitionKey: { S: "LABEL-ALLOCATION#" + claims.installationId }, InstallationId: { S: "ACTIVE" } },
+            ProjectionExpression: "GroupId,StoreCode,Revision,Enabled",
+          }
+        : {
+            TableName: "localservers",
+            Key: { store_id: { S: claims.storeCode }, server_id: { S: claims.serverId } },
+            ProjectionExpression: "#group,#active,applicationFamily,dm_support_device.revision",
+            ExpressionAttributeNames: { "#group": "group", "#active": "active" },
+          }),
       ConsistentRead: true,
-      ProjectionExpression: "#group,#active,applicationFamily,dm_support_device.revision",
-      ExpressionAttributeNames: { "#group": "group", "#active": "active" },
     }),
   );
   return reply.Item;
@@ -84,6 +102,14 @@ export async function verifyCloudDevice(
   const claims = readCloudCredential(token, spki);
   if (!claims) return;
   const row = await lookup(claims);
+  if (claims.registration === "label-ninja") {
+    return row?.Enabled?.BOOL === true &&
+      row.GroupId?.S === claims.group &&
+      row.StoreCode?.S === claims.storeCode &&
+      row.Revision?.S === claims.revision
+      ? claims
+      : undefined;
+  }
   if (
     row?.group?.S === claims.group &&
     row.active?.BOOL === true &&

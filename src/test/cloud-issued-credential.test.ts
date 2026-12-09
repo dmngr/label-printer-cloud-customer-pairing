@@ -32,6 +32,20 @@ test("the private issuer's public key and current KDS revision bind the device t
   assert.equal(await verifyCloudDevice(token, pub, async () => ({ ...row, active: { BOOL: false } })), undefined);
   assert.equal(await verifyCloudDevice(token, pub, async () => ({ ...row, group: { S: "other" } })), undefined);
   assert.equal(await verifyCloudDevice(token, pub, async () => ({ ...row, dm_support_device: { M: { revision: { S: randomUUID() } } } })), undefined);
+  const standalone: CloudDevice = { ...claims, serverId: "label-ninja:" + installationId, registration: "label-ninja" };
+  const binding = { Enabled: { BOOL: true }, GroupId: { S: claims.group }, StoreCode: { S: claims.storeCode }, Revision: { S: claims.revision } };
+  const signedLabel = issue(standalone);
+  assert.deepEqual(await verifyCloudDevice(signedLabel, pub, async () => binding), standalone);
+  assert.equal(await verifyCloudDevice(signedLabel, pub, async () => row), undefined);
+  assert.equal(await verifyCloudDevice(token, pub, async () => binding), undefined);
+  for (const change of [
+    { Enabled: { BOOL: false } },
+    { StoreCode: { S: "other" } },
+    { GroupId: { S: "other" } },
+    { Revision: { S: randomUUID() } },
+  ]) {
+    assert.equal(await verifyCloudDevice(signedLabel, pub, async () => ({ ...binding, ...change })), undefined);
+  }
   assert.equal(readCloudCredential(token, undefined), undefined);
   assert.equal(readCloudCredential(token, "other"), undefined);
   assert.equal(readCloudCredential(issue({ ...claims, deviceCode: "unrelated" }), pub), undefined);

@@ -1,4 +1,5 @@
 "use strict";
+const { isIP } = require("node:net");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -12,14 +13,31 @@ function decode(value, max) {
   const bytes = Buffer.from(value, "base64");
   if (bytes.toString("base64") === value) return bytes;
 }
-async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
-  if (!body || Object.keys(body).sort().join(",") !== "challengeId,expiresAt,installationId,keyId,publicKey,signature") return "invalid_request";
+async function announce(body, db, now = Math.floor(Date.now() / 1000), inventoryScope = process.env.PANEL_INVENTORY_INSTALLATION) {
+  if (!body || typeof body !== "object") return "invalid_request";
+  const { observedIp, ...signed } = body;
+  const hasNetwork = Object.hasOwn(signed, "localIps");
+  const fields = hasNetwork
+    ? "challengeId,expiresAt,hostname,installationId,keyId,localIps,publicKey,signature"
+    : "challengeId,expiresAt,installationId,keyId,publicKey,signature";
+  if (Object.keys(signed).sort().join(",") !== fields || (observedIp !== undefined && (typeof observedIp !== "string" || !isIP(observedIp))))
+    return "invalid_request";
+  if (
+    hasNetwork &&
+    (typeof signed.hostname !== "string" ||
+      !/^[\w.-]{1,63}$/.test(signed.hostname) ||
+      !Array.isArray(signed.localIps) ||
+      signed.localIps.length > 8 ||
+      !signed.localIps.every(ip => typeof ip === "string" && ip.length <= 45 && isIP(ip)))
+  )
+    return "invalid_request";
   const { installationId, keyId, challengeId, publicKey, expiresAt, signature } = body;
   if (!uuid4.test(installationId) || !hex.test(keyId) || !hex.test(challengeId) || !Number.isSafeInteger(expiresAt)) return "invalid_request";
   if (expiresAt <= now + 10 || expiresAt > now + 305) return "expiry_out_of_window";
   const rsaDer = decode(publicKey, 400),
     sig = decode(signature, 100);
   if (!rsaDer || !sig) return "invalid_request";
+  const includeNetwork = inventoryScope === installationId || inventoryScope === "managed-fleet";
   const boundKey = { PartitionKey: "KEY#" + keyId, InstallationId: installationId };
   const receipt = await db.get(table, boundKey);
   const der = decode(receipt?.PublicSpki, 150);
@@ -32,7 +50,17 @@ async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
       key.asymmetricKeyDetails.namedCurve !== "prime256v1" ||
       !crypto.verify(
         "sha256",
-        Buffer.from(["label-ninja/installation-presence/v1", installationId, keyId, challengeId, publicKey, expiresAt].join("\n")),
+        Buffer.from(
+          [
+            hasNetwork ? "label-ninja/installation-presence/v2" : "label-ninja/installation-presence/v1",
+            installationId,
+            keyId,
+            challengeId,
+            publicKey,
+            expiresAt,
+            ...(hasNetwork ? [signed.hostname, signed.localIps.join(",")] : []),
+          ].join("\n"),
+        ),
         key,
         sig,
       )
@@ -53,7 +81,78 @@ async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
   if (typeof node !== "string" || !/^node\/[^/]*\/[A-Za-z0-9@$]{64}$/.test(node) || typeof hw !== "string") return "invalid_registration";
   const claimKey = { IdentityKey: "NODE#" + node };
   const claim = await db.get("DMKdsManagedDeviceClaims", claimKey);
-  if (!claim || ![claim.store_id, claim.server_id].every(v => typeof v === "string" && id.test(v))) return "no_device_claim";
+  // A managed identity may have no store yet. Publish only short-lived inventory;
+  // neither this record nor its network addresses are issuer evidence or consent.
+  if (!claim) {
+    if (!includeNetwork) return "no_device_claim";
+    const group = await db.confirmedChain(node, hw);
+    if (!group) return "no_device_claim";
+    const source = hash(JSON.stringify([node, hw, keyId, group]));
+    const digest = hash(JSON.stringify([source, challengeId, publicKey, expiresAt]));
+    const gen = [digest.slice(0, 8), digest.slice(8, 12), digest.slice(12, 16), digest.slice(16, 20), digest.slice(20, 32)].join("-");
+    const candidate = {
+      InstallationId: installationId,
+      ServerId: "label-ninja:" + installationId,
+      Generation: gen,
+      ComputerName: hasNetwork ? signed.hostname : installationId,
+      SeenAt: now,
+      ExpiresAt: expiresAt,
+      SourceKey: source,
+      NodeId: node,
+      HardwareUuid: hw,
+      ManagedKeyId: keyId,
+      ...(observedIp && { ExternalIp: observedIp }),
+      ...(hasNetwork && { LocalIps: signed.localIps }),
+    };
+    const written = await db.commit([
+      {
+        ConditionCheck: {
+          TableName: table,
+          Key: { PartitionKey: "NODEKEY#" + node, InstallationId: "ACTIVE" },
+          ConditionExpression: "ManagedKeyId=:k AND ManagedInstallationId=:i AND HardwareUuid=:h",
+          ExpressionAttributeValues: { ":k": keyId, ":i": installationId, ":h": hw },
+        },
+      },
+      {
+        ConditionCheck: {
+          TableName: table,
+          Key: { PartitionKey: "LABEL-ALLOCATION#" + installationId, InstallationId: "ACTIVE" },
+          ConditionExpression: "attribute_not_exists(PartitionKey)",
+        },
+      },
+      { ConditionCheck: { TableName: "DMKdsManagedDeviceClaims", Key: claimKey, ConditionExpression: "attribute_not_exists(IdentityKey)" } },
+      {
+        ConditionCheck: {
+          TableName: "DMLabelPrinterCloudDevices",
+          Key: { DeviceCode: "installation-" + installationId },
+          ConditionExpression: "attribute_not_exists(DeviceCode)",
+        },
+      },
+      {
+        Put: {
+          TableName: table,
+          Item: { ...candidate, PartitionKey: "UNASSIGNED#" + group },
+          ConditionExpression: "attribute_not_exists(PartitionKey) OR ExpiresAt <= :expiry",
+          ExpressionAttributeValues: { ":expiry": expiresAt },
+        },
+      },
+      {
+        Put: {
+          TableName: table,
+          Item: {
+            ...candidate,
+            PartitionKey: "CHAIN-ATTEST#" + group,
+            PublicKey: rsa.export({ type: "spki", format: "pem" }),
+            ChallengeId: challengeId,
+          },
+          ConditionExpression: "attribute_not_exists(PartitionKey) OR ExpiresAt <= :expiry",
+          ExpressionAttributeValues: { ":expiry": expiresAt },
+        },
+      },
+    ]);
+    return written === false ? "conflict" : "accepted";
+  }
+  if (![claim.store_id, claim.server_id].every(v => typeof v === "string" && id.test(v))) return "no_device_claim";
   const localKey = { store_id: claim.store_id, server_id: claim.server_id };
   const row = await db.get("localservers", localKey),
     managed = row?.dm_support_device;
@@ -83,6 +182,7 @@ async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
     Generation: gen,
     ComputerName: row.hostname,
     SourceKey: owner,
+    ...(includeNetwork && { SeenAt: now, ...(observedIp && { ExternalIp: observedIp }), ...(hasNetwork && { LocalIps: signed.localIps }) }),
     ExpiresAt: expiresAt,
   };
   const evidence = {
@@ -134,6 +234,7 @@ function runtime() {
   const { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } = require("@aws-sdk/lib-dynamodb");
   const client = DynamoDBDocumentClient.from(new DynamoDBClient({}));
   store = {
+    confirmedChain: (node, hardware) => require("./support-chain").confirmedChain(node, hardware),
     get: async (TableName, Key) => {
       const projection =
         TableName === "localservers"
@@ -180,7 +281,38 @@ function logHandledError(code, suppressed) {
   if (suppressed) payload.suppression_reason = "policy";
   console.log(`ACTION:SLACK_HANDLED_ERROR_HE1=${code}|${Buffer.from(JSON.stringify(payload)).toString("base64url")}`);
 }
+// Invoked only by the Customer API and the private issuer. Public adapter accepts signed announcement fields only.
+async function confirmCandidate(body, db, now = Math.floor(Date.now() / 1000)) {
+  if (
+    !body ||
+    Object.keys(body).sort().join() !== "generation,group,installationId,operation" ||
+    body.operation !== "confirm-managed-chain" ||
+    typeof body.group !== "string" ||
+    !/^[a-zA-Z0-9_-]{1,64}$/.test(body.group) ||
+    !uuid4.test(body.installationId) ||
+    !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(body.generation)
+  )
+    return false;
+  const row = await db.get(table, { PartitionKey: "UNASSIGNED#" + body.group, InstallationId: body.installationId });
+  if (!row || row.Generation !== body.generation || row.ExpiresAt <= now + 5 || !row.NodeId || !row.HardwareUuid) return false;
+  const [active, kds, allocation, group] = await Promise.all([
+    db.get(table, { PartitionKey: "NODEKEY#" + row.NodeId, InstallationId: "ACTIVE" }),
+    db.get("DMKdsManagedDeviceClaims", { IdentityKey: "NODE#" + row.NodeId }),
+    db.get(table, { PartitionKey: "LABEL-ALLOCATION#" + body.installationId, InstallationId: "ACTIVE" }),
+    db.confirmedChain(row.NodeId, row.HardwareUuid),
+  ]);
+  return (
+    !allocation &&
+    !kds &&
+    active?.ManagedInstallationId === body.installationId &&
+    active?.ManagedKeyId === row.ManagedKeyId &&
+    active?.HardwareUuid === row.HardwareUuid &&
+    group === body.group
+  );
+}
+exports.confirmCandidate = confirmCandidate;
 exports.handler = async body => {
+  if (body?.operation === "confirm-managed-chain") return { confirmed: await confirmCandidate(body, runtime()) };
   let outcome;
   try {
     outcome = await announce(body, runtime());
