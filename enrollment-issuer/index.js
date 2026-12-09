@@ -70,14 +70,42 @@ function panelChecks(consent, now) {
         },
       },
     },
+    panelRoleCheck(consent),
+  ];
+}
+
+function panelRoleCheck(consent) {
+  return {
+    ConditionCheck: {
+      TableName: "paneldelivery_users",
+      Key: { group: panelTarget.group, user_id: consent.PanelUserId },
+      ConditionExpression: "store_id=:store AND superadmin=:yes AND (attribute_not_exists(pos) OR pos=:no)",
+      ExpressionAttributeValues: { ":store": panelTarget.store, ":yes": true, ":no": false },
+    },
+  };
+}
+
+function storePanelChecks(consent, now) {
+  return [
     {
       ConditionCheck: {
-        TableName: "paneldelivery_users",
-        Key: { group: panelTarget.group, user_id: consent.PanelUserId },
-        ConditionExpression: "store_id=:store AND superadmin=:yes AND (attribute_not_exists(pos) OR pos=:no)",
-        ExpressionAttributeValues: { ":store": panelTarget.store, ":yes": true, ":no": false },
+        TableName: "DMLabelPrinterCloudSystemsGrants",
+        Key: { TokenHash: consent.IntegrationHash },
+        ConditionExpression:
+          "Enabled=:yes AND SystemId=:sys AND #grp=:g AND StoreCodes=:stores AND contains(Scopes,:scope) AND Revision=:rev AND ExpiresAtUtc>:now",
+        ExpressionAttributeNames: { "#grp": "Group" },
+        ExpressionAttributeValues: {
+          ":yes": true,
+          ":sys": "dm-panel-kds-tp61myc63b",
+          ":g": panelTarget.group,
+          ":stores": [panelTarget.store],
+          ":scope": "commission:kds:" + panelTarget.installation,
+          ":rev": consent.GrantRevision,
+          ":now": new Date(now * 1000).toISOString().slice(0, 19) + "Z",
+        },
       },
     },
+    panelRoleCheck(consent),
   ];
 }
 
@@ -91,11 +119,20 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
   // issuer ignores this format because it deliberately omits MembershipHash.
   const workforce = consent?.AuthorityKind === "workforce-v1";
   const memberHash = workforce ? consent.ParentMember : consent?.MembershipHash;
-  const panel = consent?.AuthorityKind === "panel-office-v2";
+  const storePanel = consent?.AuthorityKind === "panel-store-v1";
+  const panel = storePanel || consent?.AuthorityKind === "panel-office-v2";
   if (panel) {
     const m = typeof consent.PanelRequest === "string" && /^office2\.([1-9][0-9]{9})\.[a-f0-9]{64}$/.exec(consent.PanelRequest);
     if (
-      !m ||
+      (storePanel
+        ? !hex.test(consent.IntegrationHash ?? "") ||
+          !Number.isSafeInteger(consent.GrantRevision) ||
+          consent.GrantRevision < 1 ||
+          consent.PanelRequest !== undefined ||
+          !Number.isSafeInteger(consent.RequestedAt) ||
+          consent.RequestedAt > now ||
+          consent.ExpiresAt > consent.RequestedAt + 120
+        : !m || consent.ExpiresAt > +m[1] + 900 || consent.IntegrationHash !== undefined || consent.GrantRevision !== undefined) ||
       group !== panelTarget.group ||
       installationId !== panelTarget.installation ||
       consent.StoreCode !== panelTarget.store ||
@@ -108,11 +145,11 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
       !consent.PanelUserId ||
       !Number.isSafeInteger(consent.ExpiresAt) ||
       consent.ExpiresAt <= now ||
-      consent.ExpiresAt > +m[1] + 900 ||
-      [consent.MembershipHash, consent.GrantScope, consent.ParentMember, consent.SubjectId, consent.GrantRevision].some(v => v !== undefined)
+      [consent.MembershipHash, consent.GrantScope, consent.ParentMember, consent.SubjectId].some(v => v !== undefined)
     )
       return;
-  } else if (workforce) {
+  } else if (consent?.IntegrationHash !== undefined) return;
+  else if (workforce) {
     if (
       consent.PanelRequest !== undefined ||
       consent.PanelUserId !== undefined ||
@@ -218,7 +255,7 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
       .update("label-ninja/pickup/v1:" + proof.ChallengeId)
       .digest("hex");
   await db.commit([
-    ...(panel ? panelChecks(consent, clock()) : [{ ConditionCheck: membership }]),
+    ...(storePanel ? storePanelChecks(consent, clock()) : panel ? panelChecks(consent, clock()) : [{ ConditionCheck: membership }]),
     ...(workforce
       ? [
           {
@@ -291,17 +328,27 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
         UpdateExpression: "SET DispatchedAt = :when, CredentialId = :id",
         ConditionExpression:
           match +
-          (panel
-            ? " AND AuthorityKind = :kind AND PanelRequest = :request AND PanelUserId = :user AND ExpiresAt = :expiry AND attribute_not_exists(MembershipHash) AND attribute_not_exists(ParentMember)"
-            : workforce
-              ? " AND AuthorityKind = :kind AND GrantScope = :scope AND ParentMember = :member AND SubjectId = :subject AND GrantRevision = :revision AND attribute_not_exists(MembershipHash)"
-              : " AND MembershipHash = :member AND attribute_not_exists(AuthorityKind)") +
+          (storePanel
+            ? " AND AuthorityKind=:kind AND IntegrationHash=:hash AND GrantRevision=:rev AND PanelUserId=:user AND ExpiresAt=:expiry AND attribute_not_exists(PanelRequest) AND attribute_not_exists(MembershipHash)"
+            : panel
+              ? " AND AuthorityKind = :kind AND PanelRequest = :request AND PanelUserId = :user AND ExpiresAt = :expiry AND attribute_not_exists(MembershipHash) AND attribute_not_exists(ParentMember)"
+              : workforce
+                ? " AND AuthorityKind = :kind AND GrantScope = :scope AND ParentMember = :member AND SubjectId = :subject AND GrantRevision = :revision AND attribute_not_exists(MembershipHash)"
+                : " AND MembershipHash = :member AND attribute_not_exists(AuthorityKind)") +
           " AND attribute_not_exists(DispatchedAt) AND ExpiresAt > :when",
         ExpressionAttributeValues: {
           ...target,
-          ...(panel
-            ? { ":kind": "panel-office-v2", ":request": consent.PanelRequest, ":user": consent.PanelUserId, ":expiry": consent.ExpiresAt }
-            : { ":member": memberHash }),
+          ...(storePanel
+            ? {
+                ":kind": "panel-store-v1",
+                ":hash": consent.IntegrationHash,
+                ":rev": consent.GrantRevision,
+                ":user": consent.PanelUserId,
+                ":expiry": consent.ExpiresAt,
+              }
+            : panel
+              ? { ":kind": "panel-office-v2", ":request": consent.PanelRequest, ":user": consent.PanelUserId, ":expiry": consent.ExpiresAt }
+              : { ":member": memberHash }),
           ...(workforce
             ? { ":kind": "workforce-v1", ":scope": consent.GrantScope, ":subject": consent.SubjectId, ":revision": consent.GrantRevision }
             : {}),

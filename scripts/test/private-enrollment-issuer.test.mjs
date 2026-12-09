@@ -207,3 +207,52 @@ test("Panel consent dispatch atomically requires both the office approval and cu
   await f.dispatch();
   assert.equal(f.commits.length, 1);
 });
+
+test("store Panel dispatch is fenced by the independent integration revision, live role and device evidence", async () => {
+  function storeFixture() {
+    const f = setup(true);
+    delete f.consent.MembershipHash;
+    Object.assign(f.consent, {
+      AuthorityKind: "panel-store-v1",
+      PanelUserId: "store-admin",
+      IntegrationHash: "f".repeat(64),
+      GrantRevision: 7,
+      RequestedAt: 1800000000,
+    });
+    return f;
+  }
+  const f = storeFixture();
+  await f.dispatch();
+  await f.dispatch();
+  assert.equal(f.commits.length, 1);
+  const checks = f.commits[0].map(i => i.ConditionCheck).filter(Boolean);
+  const grant = checks.find(i => i.TableName === "DMLabelPrinterCloudSystemsGrants");
+  assert.deepEqual(grant.Key, { TokenHash: "f".repeat(64) });
+  assert.equal(grant.ExpressionAttributeValues[":scope"], "commission:kds:" + f.installationId);
+  assert.equal(grant.ExpressionAttributeValues[":rev"], 7);
+  assert.match(grant.ConditionExpression, /Enabled=:yes/);
+  assert.equal(checks.find(i => i.TableName === "paneldelivery_users").Key.user_id, "store-admin");
+  assert.ok(checks.some(i => i.TableName === "localservers"));
+  assert.equal(
+    checks.some(i => i.TableName === "DMPanelLabelNinjaOfficeApprovals"),
+    false,
+  );
+  for (const patch of [
+    { GrantRevision: 0 },
+    { MembershipHash: "a".repeat(64) },
+    { PanelRequest: "unexpected" },
+    { StoreCode: "303985" },
+    { ServerId: "other" },
+    { IntegrationHash: "unregistered" },
+    { ExpiresAt: 1800000300 },
+  ]) {
+    const x = storeFixture();
+    Object.assign(x.consent, patch);
+    await x.dispatch();
+    assert.equal(x.commits.length, 0);
+  }
+  const x = storeFixture();
+  x.proof.ComputerName = "different";
+  await x.dispatch();
+  assert.equal(x.commits.length, 0);
+});
