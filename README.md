@@ -95,6 +95,16 @@ SSM authorization-configuration failures. Known failures emit the canonical
 `ACTION:SLACK_HANDLED_ERROR_HE1=` marker. Unexpected failures emit
 `RequestId FAILED`; successful requests emit `RequestId SUCCESS`.
 
+The private installation verifier prints `RequestId SUCCESS` when it publishes
+an offer. A rejected announcement prints `installation_presence_<reason>`. The
+policy suppresses that code, so it appears only in the daily handled-errors
+report. A DynamoDB failure prints the unsuppressed
+`installation_presence_dynamodb_failed` code. Any other error prints only its
+name and stack. Both print `RequestId FAILED` and keep alerting. The verifier is
+packaged from its own directory, so `enrollment-verifier/custom_errors.policy.json`
+is a copy of the root policy. A test keeps the two identical: change both
+together.
+
 ## Managed installation enrollment
 
 The private functions in `cloudformation/private-enrollment-issuer.yaml` support

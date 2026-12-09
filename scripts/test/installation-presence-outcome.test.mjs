@@ -6,8 +6,9 @@ import { createRequire } from "node:module";
 import Module from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 // The Lambda runtime provides the AWS SDK; here a fake client answers its two commands.
 class GetCommand {
@@ -145,6 +146,7 @@ test("a DynamoDB failure is named, unsuppressed and never ends with RequestId SU
     },
   ]);
   assert.ok(lines.includes('ERROR installation_presence_failed {"name":"AccessDeniedException","status":400}'));
+  assert.equal(lines.at(-1), "RequestId FAILED");
   assert.ok(!lines.includes("RequestId SUCCESS"));
 });
 
@@ -156,6 +158,7 @@ test("a crash stays loud: no marker, no RequestId SUCCESS, and the error with it
   const { result, lines } = await run(verifier.handler, body);
   assert.deepEqual(result, { accepted: false });
   assert.deepEqual(markers(lines), []);
+  assert.equal(lines.at(-1), "RequestId FAILED");
   assert.ok(!lines.includes("RequestId SUCCESS"));
   assert.match(lines.join("\n"), /^ERROR installation_presence_failed \{"name":"TypeError","stack":"TypeError: boom/m);
 });
@@ -169,6 +172,14 @@ test("without the policy file beside it, a rejection is not suppressed", async (
   assert.deepEqual(result, { accepted: true });
   assert.equal(markers(lines)[0].payload.suppressed, false);
   assert.ok(!lines.includes("RequestId SUCCESS"));
+});
+
+test("the policy copy packaged with the verifier is identical to the repository's policy", () => {
+  assert.equal(
+    readFileSync(path.join(root, "enrollment-verifier", "custom_errors.policy.json"), "utf8"),
+    readFileSync(path.join(root, "custom_errors.policy.json"), "utf8"),
+    "enrollment-verifier/custom_errors.policy.json must be a copy of custom_errors.policy.json",
+  );
 });
 
 test("every code the verifier can print has an explicit decision in custom_errors.policy.json", () => {

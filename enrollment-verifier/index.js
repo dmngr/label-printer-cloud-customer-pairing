@@ -161,19 +161,15 @@ function runtime() {
   };
   return store;
 }
-// The deployed package carries the repository's custom_errors.policy.json beside this file; tests read it from the root.
-// Without it no handled error is suppressed, so a rejection alerts instead of being silenced.
+// This function is packaged from its own directory, so it reads the copy of the repository's custom_errors.policy.json kept
+// beside this file; a test keeps the copy identical to the root file. Without it no handled error is suppressed.
 let policy;
 function policySuppresses(code) {
   if (policy === undefined) {
-    policy = null;
-    for (const file of [path.join(__dirname, "custom_errors.policy.json"), path.join(__dirname, "..", "custom_errors.policy.json")]) {
-      try {
-        policy = JSON.parse(fs.readFileSync(file, "utf8"));
-        break;
-      } catch {
-        // try the next location
-      }
+    try {
+      policy = JSON.parse(fs.readFileSync(path.join(__dirname, "custom_errors.policy.json"), "utf8"));
+    } catch {
+      policy = null;
     }
   }
   const rule = policy?.errors?.[code]?.emit_requestid_success;
@@ -200,6 +196,7 @@ exports.handler = async body => {
         stack: e?.$metadata ? undefined : String(e?.stack),
       }),
     );
+    console.log("RequestId FAILED");
     return { accepted: false };
   }
   if (outcome !== "accepted") {
