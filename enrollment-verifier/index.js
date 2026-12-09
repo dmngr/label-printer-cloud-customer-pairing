@@ -1,5 +1,7 @@
 "use strict";
 const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
 const table = "DMLabelPrinterCloudEnrollments";
 const hash = data => crypto.createHash("sha256").update(data).digest("hex");
 const id = /^[\w.:-]{1,128}$/;
@@ -11,24 +13,17 @@ function decode(value, max) {
   if (bytes.toString("base64") === value) return bytes;
 }
 async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
-  if (!body || Object.keys(body).sort().join(",") !== "challengeId,expiresAt,installationId,keyId,publicKey,signature") return;
+  if (!body || Object.keys(body).sort().join(",") !== "challengeId,expiresAt,installationId,keyId,publicKey,signature") return "invalid_request";
   const { installationId, keyId, challengeId, publicKey, expiresAt, signature } = body;
-  if (
-    !uuid4.test(installationId) ||
-    !hex.test(keyId) ||
-    !hex.test(challengeId) ||
-    !Number.isSafeInteger(expiresAt) ||
-    expiresAt <= now + 10 ||
-    expiresAt > now + 305
-  )
-    return;
+  if (!uuid4.test(installationId) || !hex.test(keyId) || !hex.test(challengeId) || !Number.isSafeInteger(expiresAt)) return "invalid_request";
+  if (expiresAt <= now + 10 || expiresAt > now + 305) return "expiry_out_of_window";
   const rsaDer = decode(publicKey, 400),
     sig = decode(signature, 100);
-  if (!rsaDer || !sig) return;
+  if (!rsaDer || !sig) return "invalid_request";
   const boundKey = { PartitionKey: "KEY#" + keyId, InstallationId: installationId };
   const receipt = await db.get(table, boundKey);
   const der = decode(receipt?.PublicSpki, 150);
-  if (!der || hash(der) !== keyId) return;
+  if (!der || hash(der) !== keyId) return "unknown_key";
   let rsa;
   try {
     const key = crypto.createPublicKey({ key: der, format: "der", type: "spki" });
@@ -42,23 +37,23 @@ async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
         sig,
       )
     )
-      return;
+      return "bad_signature";
     rsa = crypto.createPublicKey({ key: rsaDer, format: "der", type: "spki" });
     if (
       rsa.asymmetricKeyType !== "rsa" ||
       rsa.asymmetricKeyDetails.modulusLength !== 2048 ||
       !rsa.export({ type: "spki", format: "der" }).equals(rsaDer)
     )
-      return;
+      return "invalid_process_key";
   } catch {
-    return;
+    return "invalid_key_material";
   }
   const node = receipt.NodeId,
     hw = receipt.HardwareUuid;
-  if (typeof node !== "string" || !/^node\/[^/]*\/[A-Za-z0-9@$]{64}$/.test(node) || typeof hw !== "string") return;
+  if (typeof node !== "string" || !/^node\/[^/]*\/[A-Za-z0-9@$]{64}$/.test(node) || typeof hw !== "string") return "invalid_registration";
   const claimKey = { IdentityKey: "NODE#" + node };
   const claim = await db.get("DMKdsManagedDeviceClaims", claimKey);
-  if (!claim || ![claim.store_id, claim.server_id].every(v => typeof v === "string" && id.test(v))) return;
+  if (!claim || ![claim.store_id, claim.server_id].every(v => typeof v === "string" && id.test(v))) return "no_device_claim";
   const localKey = { store_id: claim.store_id, server_id: claim.server_id };
   const row = await db.get("localservers", localKey),
     managed = row?.dm_support_device;
@@ -74,7 +69,7 @@ async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
     typeof row.hostname !== "string" ||
     !/^[\w.-]{1,63}$/.test(row.hostname)
   )
-    return;
+    return "not_managed_kds";
   const group = row.group,
     rev = managed.revision;
   const owner = hash(JSON.stringify([node, hw, claim.store_id, claim.server_id, rev]));
@@ -100,7 +95,7 @@ async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
     ChallengeId: challengeId,
     ManagedKeyId: keyId,
   };
-  await db.commit([
+  const written = await db.commit([
     {
       ConditionCheck: {
         TableName: table,
@@ -130,6 +125,7 @@ async function announce(body, db, now = Math.floor(Date.now() / 1000)) {
     },
     { Put: { TableName: table, Item: evidence } },
   ]);
+  return written === false ? "conflict" : "accepted";
 }
 let store;
 function runtime() {
@@ -158,19 +154,59 @@ function runtime() {
           e.CancellationReasons.some(r => r.Code === "ConditionalCheckFailed") &&
           e.CancellationReasons.every(r => !r.Code || ["None", "ConditionalCheckFailed"].includes(r.Code))
         )
-          return;
+          return false;
         throw e;
       }
     },
   };
   return store;
 }
+// This function is packaged from its own directory, so it reads the copy of the repository's custom_errors.policy.json kept
+// beside this file; a test keeps the copy identical to the root file. Without it no handled error is suppressed.
+let policy;
+function policySuppresses(code) {
+  if (policy === undefined) {
+    try {
+      policy = JSON.parse(fs.readFileSync(path.join(__dirname, "custom_errors.policy.json"), "utf8"));
+    } catch {
+      policy = null;
+    }
+  }
+  const rule = policy?.errors?.[code]?.emit_requestid_success;
+  return typeof rule === "boolean" ? rule : policy?.defaults?.emit_requestid_success === true;
+}
+function logHandledError(code, suppressed) {
+  const payload = { v: 2, error_code: code, suppressed, policy_suppressed: suppressed };
+  if (suppressed) payload.suppression_reason = "policy";
+  console.log(`ACTION:SLACK_HANDLED_ERROR_HE1=${code}|${Buffer.from(JSON.stringify(payload)).toString("base64url")}`);
+}
 exports.handler = async body => {
+  let outcome;
   try {
-    await announce(body, runtime());
-    return { accepted: true };
-  } catch {
+    outcome = await announce(body, runtime());
+  } catch (e) {
+    // A DynamoDB failure is named and stays loud; any other error is a crash and stays loud without a code.
+    if (e?.$metadata) logHandledError("installation_presence_dynamodb_failed", false);
+    console.error(
+      "installation_presence_failed",
+      JSON.stringify({
+        name: e?.name,
+        status: e?.$metadata?.httpStatusCode,
+        reasons: e?.CancellationReasons?.map(r => r.Code),
+        stack: e?.$metadata ? undefined : String(e?.stack),
+      }),
+    );
+    console.log("RequestId FAILED");
     return { accepted: false };
   }
+  if (outcome !== "accepted") {
+    const code = "installation_presence_" + outcome;
+    const suppressed = policySuppresses(code);
+    logHandledError(code, suppressed);
+    if (suppressed) console.log("RequestId SUCCESS");
+    return { accepted: true };
+  }
+  console.log("RequestId SUCCESS");
+  return { accepted: true };
 };
 exports.announce = announce;
