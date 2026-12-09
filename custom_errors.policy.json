@@ -44,6 +44,50 @@
     "customer_pairing_authorization_configuration_error": {
       "emit_requestid_success": false,
       "notes": "The shared bearer SecureString could not be loaded from SSM (HTTP 500)."
+    },
+    "installation_presence_invalid_request": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: the presence body has the wrong keys, formats or encoding. Quiet: daily report only (operator decision, task 1248h53kma7)."
+    },
+    "installation_presence_expiry_out_of_window": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: expiresAt is not 10 to 305 seconds ahead (expired or clock skew). Quiet: daily report only."
+    },
+    "installation_presence_unknown_key": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: no registered key matches keyId for this installation. Quiet: daily report only."
+    },
+    "installation_presence_bad_signature": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: the registered key is not P-256 or the presence signature does not verify. Quiet: daily report only."
+    },
+    "installation_presence_invalid_process_key": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: the announced process key is not a canonical RSA-2048 SPKI. Quiet: daily report only."
+    },
+    "installation_presence_invalid_key_material": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: a key or signature could not be parsed. Quiet: daily report only."
+    },
+    "installation_presence_invalid_registration": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: the stored key registration has no valid NodeId or HardwareUuid. Quiet: daily report only."
+    },
+    "installation_presence_no_device_claim": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: the node has no valid managed-device claim. Quiet: daily report only."
+    },
+    "installation_presence_not_managed_kds": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: the localservers row is not an active managed KDS bound to this node and hardware. Quiet: daily report only."
+    },
+    "installation_presence_conflict": {
+      "emit_requestid_success": true,
+      "notes": "Installation verifier: the write was refused by its conditions (binding changed or another source holds the offer). Quiet: daily report only."
+    },
+    "installation_presence_dynamodb_failed": {
+      "emit_requestid_success": false,
+      "notes": "Installation verifier: a DynamoDB call failed (error name and status are logged). Loud: the request returns accepted=false."
     }
   }
 }
