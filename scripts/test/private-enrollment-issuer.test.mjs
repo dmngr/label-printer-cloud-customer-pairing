@@ -361,7 +361,8 @@ test("unassigned selection requires a new managed chain check and a single alloc
   f.db.confirmChain = async () => false;
   await f.deliver();
   assert.equal(f.commits.length, 0);
-  f.db.confirmChain = async (group, id, generation) => group === "group-a" && id === f.installationId && generation === f.consent.Generation;
+  f.db.confirmChain = async (group, id, generation, store) =>
+    group === "group-a" && id === f.installationId && generation === f.consent.Generation && store === f.consent.StoreCode;
   await f.deliver();
   assert.equal(f.commits.length, 1);
   const tx = f.commits[0],

@@ -18,6 +18,27 @@ async function confirmedChain(node, hardware, key = readKey, request = fetch) {
   if (res.status === 404 || res.status === 409) return;
   if (!res.ok) throw new Error("managed_inventory_unavailable");
   const data = await res.json();
+  if (data && typeof data === "object" && "confirmedLabelStore" in data) {
+    const target = data.confirmedLabelStore;
+    if (
+      !("confirmedGroup" in data) &&
+      "nodeId" in data &&
+      "hardwareUuid" in data &&
+      data.nodeId === node &&
+      data.hardwareUuid === hardware &&
+      target &&
+      typeof target === "object" &&
+      Object.keys(target).sort().join() === "group,store" &&
+      "group" in target &&
+      "store" in target &&
+      typeof target.group === "string" &&
+      /^[a-zA-Z0-9_-]{1,64}$/.test(target.group) &&
+      typeof target.store === "string" &&
+      /^[0-9]{6}$/.test(target.store)
+    )
+      return { group: target.group, store: target.store };
+    return;
+  }
   if (
     data &&
     typeof data === "object" &&

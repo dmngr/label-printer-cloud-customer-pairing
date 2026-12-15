@@ -85,14 +85,17 @@ async function announce(body, db, now = Math.floor(Date.now() / 1000), inventory
   // neither this record nor its network addresses are issuer evidence or consent.
   if (!claim) {
     if (!includeNetwork) return "no_device_claim";
-    const group = await db.confirmedChain(node, hw);
-    if (!group) return "no_device_claim";
-    const source = hash(JSON.stringify([node, hw, keyId, group]));
+    const scope = await db.confirmedChain(node, hw);
+    const group = typeof scope === "string" ? scope : scope?.group;
+    const restricted = typeof scope === "string" ? undefined : scope?.store;
+    if (!group || (typeof scope !== "string" && !restricted)) return "no_device_claim";
+    const source = hash(JSON.stringify([node, hw, keyId, group, ...(restricted ? [restricted] : [])]));
     const digest = hash(JSON.stringify([source, challengeId, publicKey, expiresAt]));
     const gen = [digest.slice(0, 8), digest.slice(8, 12), digest.slice(12, 16), digest.slice(16, 20), digest.slice(20, 32)].join("-");
     const candidate = {
       InstallationId: installationId,
       ServerId: "label-ninja:" + installationId,
+      ...(restricted && { RestrictedStoreCode: restricted }),
       Generation: gen,
       ComputerName: hasNetwork ? signed.hostname : installationId,
       SeenAt: now,
@@ -285,7 +288,8 @@ function logHandledError(code, suppressed) {
 async function confirmCandidate(body, db, now = Math.floor(Date.now() / 1000)) {
   if (
     !body ||
-    Object.keys(body).sort().join() !== "generation,group,installationId,operation" ||
+    !["generation,group,installationId,operation", "generation,group,installationId,operation,store"].includes(Object.keys(body).sort().join()) ||
+    ("store" in body && (typeof body.store !== "string" || !id.test(body.store))) ||
     body.operation !== "confirm-managed-chain" ||
     typeof body.group !== "string" ||
     !/^[a-zA-Z0-9_-]{1,64}$/.test(body.group) ||
@@ -305,7 +309,7 @@ async function confirmCandidate(body, db, now = Math.floor(Date.now() / 1000)) {
     !hex.test(row.ManagedKeyId)
   )
     return false;
-  const [active, kds, allocation, group] = await Promise.all([
+  const [active, kds, allocation, scope] = await Promise.all([
     db.get(table, { PartitionKey: "NODEKEY#" + row.NodeId, InstallationId: "ACTIVE" }),
     db.get("DMKdsManagedDeviceClaims", { IdentityKey: "NODE#" + row.NodeId }),
     db.get(table, { PartitionKey: "LABEL-ALLOCATION#" + body.installationId, InstallationId: "ACTIVE" }),
@@ -317,7 +321,9 @@ async function confirmCandidate(body, db, now = Math.floor(Date.now() / 1000)) {
     active?.ManagedInstallationId === body.installationId &&
     active?.ManagedKeyId === row.ManagedKeyId &&
     active?.HardwareUuid === row.HardwareUuid &&
-    group === body.group
+    (typeof scope === "string"
+      ? scope === body.group && row.RestrictedStoreCode === undefined
+      : scope?.group === body.group && !!scope.store && scope.store === body.store && row.RestrictedStoreCode === body.store)
   );
 }
 // A still-fresh announcement is not sufficient after a PC changes stores.
