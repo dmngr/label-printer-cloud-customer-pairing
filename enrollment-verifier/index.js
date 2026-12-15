@@ -294,7 +294,17 @@ async function confirmCandidate(body, db, now = Math.floor(Date.now() / 1000)) {
   )
     return false;
   const row = await db.get(table, { PartitionKey: "UNASSIGNED#" + body.group, InstallationId: body.installationId });
-  if (!row || row.Generation !== body.generation || row.ExpiresAt <= now + 5 || !row.NodeId || !row.HardwareUuid) return false;
+  if (
+    !row ||
+    row.Generation !== body.generation ||
+    !Number.isSafeInteger(row.ExpiresAt) ||
+    row.ExpiresAt <= now + 5 ||
+    row.ExpiresAt > now + 305 ||
+    !row.NodeId ||
+    !row.HardwareUuid ||
+    !hex.test(row.ManagedKeyId)
+  )
+    return false;
   const [active, kds, allocation, group] = await Promise.all([
     db.get(table, { PartitionKey: "NODEKEY#" + row.NodeId, InstallationId: "ACTIVE" }),
     db.get("DMKdsManagedDeviceClaims", { IdentityKey: "NODE#" + row.NodeId }),
@@ -310,9 +320,68 @@ async function confirmCandidate(body, db, now = Math.floor(Date.now() / 1000)) {
     group === body.group
   );
 }
+// A still-fresh announcement is not sufficient after a PC changes stores.
+// Return a boolean only. Hardware, support identifiers and proof keys stay private.
+async function confirmStore(body, db, now = Math.floor(Date.now() / 1000), scope = process.env.PANEL_INVENTORY_INSTALLATION) {
+  if (
+    !body ||
+    Object.keys(body).sort().join() !== "generation,group,installationId,operation,store" ||
+    body.operation !== "confirm-managed-store" ||
+    typeof body.group !== "string" ||
+    !/^[a-zA-Z0-9_-]{1,64}$/.test(body.group) ||
+    typeof body.store !== "string" ||
+    !/^[0-9]{1,20}$/.test(body.store) ||
+    !uuid4.test(body.installationId) ||
+    !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(body.generation) ||
+    (scope !== "managed-fleet" && scope !== body.installationId)
+  )
+    return false;
+  const proof = await db.get(table, { PartitionKey: "ATTEST#" + body.group, InstallationId: body.installationId });
+  if (
+    !proof ||
+    proof.Generation !== body.generation ||
+    proof.StoreCode !== body.store ||
+    !Number.isSafeInteger(proof.ExpiresAt) ||
+    proof.ExpiresAt <= now + 5 ||
+    proof.ExpiresAt > now + 305 ||
+    !proof.ServerId ||
+    !proof.NodeId ||
+    !proof.HardwareUuid ||
+    !hex.test(proof.ManagedKeyId) ||
+    !proof.ComputerName ||
+    !uuid4.test(proof.Revision)
+  )
+    return false;
+  const [active, claim, row, allocation] = await Promise.all([
+    db.get(table, { PartitionKey: "NODEKEY#" + proof.NodeId, InstallationId: "ACTIVE" }),
+    db.get("DMKdsManagedDeviceClaims", { IdentityKey: "NODE#" + proof.NodeId }),
+    db.get("localservers", { store_id: body.store, server_id: proof.ServerId }),
+    db.get(table, { PartitionKey: "LABEL-ALLOCATION#" + body.installationId, InstallationId: "ACTIVE" }),
+  ]);
+  return (
+    !allocation &&
+    active?.ManagedInstallationId === body.installationId &&
+    active.ManagedKeyId === proof.ManagedKeyId &&
+    active.HardwareUuid === proof.HardwareUuid &&
+    claim?.store_id === body.store &&
+    claim.server_id === proof.ServerId &&
+    row?.group === body.group &&
+    row.active === true &&
+    row.applicationFamily === "kds" &&
+    row.hostname === proof.ComputerName &&
+    row.dm_support_device?.revision === proof.Revision &&
+    row.dm_support_device.node_id === proof.NodeId &&
+    row.dm_support_device.hardware_uuid === proof.HardwareUuid
+  );
+}
+exports.confirmStore = confirmStore;
 exports.confirmCandidate = confirmCandidate;
 exports.handler = async body => {
-  if (body?.operation === "confirm-managed-chain") return { confirmed: await confirmCandidate(body, runtime()) };
+  if (body?.operation === "confirm-managed-store") return { confirmed: await confirmStore(body, runtime()) };
+  if (body?.operation === "confirm-managed-chain") {
+    const scope = process.env.PANEL_INVENTORY_INSTALLATION;
+    return { confirmed: (scope === "managed-fleet" || scope === body.installationId) && (await confirmCandidate(body, runtime())) };
+  }
   let outcome;
   try {
     outcome = await announce(body, runtime());
@@ -339,6 +408,7 @@ exports.handler = async body => {
     return { accepted: true };
   }
   console.log("RequestId SUCCESS");
-  return { accepted: true };
+  const scope = process.env.PANEL_INVENTORY_INSTALLATION;
+  return { accepted: true, ...((scope === "managed-fleet" || scope === body.installationId) && { managed: true }) };
 };
 exports.announce = announce;

@@ -161,3 +161,29 @@ and the Windows credential stores require no changes during this rollback.
 The customer API can submit a `workforce-v1` consent following corporate sign-in and a store assignment. The private issuer checks the parent group membership, assignment revision, subject and store in the same DynamoDB transaction that publishes the device envelope. A pinned assignment additionally checks the installation and KDS server. The signed installation challenge, current managed KDS registration and device-ownership conditions also apply. The customer API owns grant assignment and withdrawal.
 
 Release the issuer code directory and its restricted `ConditionCheckItem` permission together through the existing private CloudFormation stack, before enabling the customer API's workforce configuration. Preserve existing parameters and stream settings on update. For rollback, disable technician access in the customer API and restore the previous issuer package and policy. Older issuers ignore workforce consent because that consent omits the legacy membership field. Verify enrollment by the device’s first authenticated sync.
+
+## DM Panel store pairing
+
+The [store runbook](https://github.com/dmngr/label-printer-cloud-customer-api/blob/main/docs/panel-unpaired.md)
+covers the operator flow. A verified store SuperAdmin selects one managed
+installation in DM Panel. No separate Systems grant is used for this route.
+The existing office, technician and product-authorized flows keep their checks.
+
+The private verifier accepts an authenticated managed presence before returning
+the boolean used by catalog-sync to request network metadata. A KDS must have a
+current claim and active registration. Without a claim, the read-only Support
+lookup must confirm one chain. Neither client IP nor hostname decides the store.
+The issuer accepts only a short-lived session consent with a live store role,
+the matching attestation, a current managed key and no device conflict. The
+transaction rechecks the KDS mapping or reserves the unassigned installation.
+It writes one sealed pickup. Only the next authenticated catalog sync confirms
+the connection.
+
+### Rollout controls
+
+- Keep the existing stream ARN and signing key. Validate the SAM template and inspect the change set for replacements before deploying. The private functions share the production stack. Keep the existing device consumers and enrolled PCs intact.
+- Set `InventoryInstallation` to an approved installation UUID to validate one PC. Use `managed-fleet` for all verified stores. Empty disables new Panel selections and session dispatch. This switch never pairs a device by itself.
+- The original receipt role is bounded to one pilot key and node. Keep `ManagedReceiptRoleName` empty. For the shared managed installer, opt in with `EnableManagedStoreReceipts=true` only with fleet scope. The role `dm-support-label-managed-store-receipts` trusts the existing DM Support service user in the DM account and permits only transactional public key and node receipts. It cannot grant consent, sign, read Panel records or print.
+- Configure the existing Support CLI workload profile to assume that role. Confirm its identity and effective permissions before selecting the profile in `labelPrinterManagedIdentityAwsProfile`. Reconcile the old one-device assignment and any pending pilot receipt before enabling `labelPrinterManagedIdentityReceiptsEnabled`. The two receipt modes cannot run together. Check the enabled update policies first. Do not enable a shared channel update as part of this configuration.
+- Deploy catalog-sync, Customer API and Panel. Verify the reviewed Windows package in a controlled environment before normal managed install or upgrade. Confirm the public receipt from that operation and the first signed presence. Use a designated device for any live test. Already paired installations do not need another pairing.
+- Roll back by disabling the shared writer first, restoring the previous inventory scope and package revisions, and retaining the signing key, receipt history and all existing bindings. Re-enable the previous pilot settings only after the new writer has stopped.

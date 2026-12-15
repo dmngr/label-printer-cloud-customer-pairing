@@ -194,3 +194,59 @@ test("the chain reader binds both hardware identifiers to the management server 
   assert.equal(await lookup({}, 409), undefined);
   await assert.rejects(lookup({}, 503), /managed_inventory_unavailable/);
 });
+
+test("network listing and pairing require the same live managed KDS claim and attestation", async () => {
+  const { confirmStore } = require("../../enrollment-verifier");
+  const installationId = randomUUID(),
+    generation = randomUUID(),
+    rev = randomUUID(),
+    hw = randomUUID(),
+    node = "node//" + "Z".repeat(64);
+  const req = { operation: "confirm-managed-store", group: "group-a", store: "654321", installationId, generation };
+  const proof = {
+    Generation: generation,
+    StoreCode: req.store,
+    ServerId: "kds",
+    NodeId: node,
+    HardwareUuid: hw,
+    ManagedKeyId: "b".repeat(64),
+    Revision: rev,
+    ComputerName: "pc",
+    ExpiresAt: now + 60,
+  };
+  const records = {
+    "ATTEST#group-a": proof,
+    ["NODEKEY#" + node]: { ManagedInstallationId: installationId, ManagedKeyId: proof.ManagedKeyId, HardwareUuid: hw },
+    DMKdsManagedDeviceClaims: { store_id: req.store, server_id: "kds" },
+    localservers: {
+      group: req.group,
+      applicationFamily: "kds",
+      active: true,
+      hostname: "pc",
+      dm_support_device: { node_id: node, hardware_uuid: hw, revision: rev },
+    },
+  };
+  const db = { get: async (table, key) => records[key.PartitionKey ?? table] };
+  const confirm = (body = req, scope = "managed-fleet") => confirmStore(body, db, now, scope);
+  assert.equal(await confirm(), true);
+  assert.equal(await confirm(req, installationId), true);
+  assert.equal(await confirm(req, ""), false);
+  assert.equal(await confirm({ ...req, store: "123456" }), false);
+  assert.equal(await confirm({ ...req, group: "group-b" }), false);
+  assert.equal(await confirm({ ...req, generation: randomUUID() }), false);
+  assert.equal(await confirm({ ...req, ip: "203.0.113.1" }), false);
+  for (const [row, key, value] of [
+    [proof, "ExpiresAt", now],
+    [records.localservers, "active", false],
+    [records.localservers.dm_support_device, "revision", randomUUID()],
+    [records.DMKdsManagedDeviceClaims, "server_id", "other"],
+    [records["NODEKEY#" + node], "HardwareUuid", randomUUID()],
+  ]) {
+    const before = row[key];
+    row[key] = value;
+    assert.equal(await confirm(), false);
+    row[key] = before;
+  }
+  records["LABEL-ALLOCATION#" + installationId] = {};
+  assert.equal(await confirm(), false);
+});
