@@ -129,6 +129,21 @@ test("a managed installation advertises a fresh signed process key, receives one
   assert.equal(await confirmCandidate({ ...check, group: "other" }, registry, now), false);
   assert.equal(await confirmCandidate(check, { ...registry, confirmedChain: async () => "different" }, now), false);
   assert.equal(await confirmCandidate(check, registry, now + 120), false);
+  const scoped = { ...registry, confirmedChain: async () => ({ group: "group", store: "123456" }) };
+  assert.equal(await announce(presence, scoped, now, installationId), "accepted");
+  const limited = rows.get("UNASSIGNED#group");
+  assert.notEqual(limited.Generation, pending.Generation);
+  assert.equal(limited.RestrictedStoreCode, "123456");
+  assert.equal(rows.get("CHAIN-ATTEST#group").RestrictedStoreCode, "123456");
+  const request = { ...check, generation: limited.Generation };
+  assert.equal(await confirmCandidate(request, scoped, now), false);
+  assert.equal(await confirmCandidate({ ...request, store: "654321" }, scoped, now), false);
+  assert.equal(await confirmCandidate({ ...request, store: "123456" }, scoped, now), true);
+  assert.equal(await confirmCandidate({ ...request, store: "123456" }, registry, now), false);
+  assert.equal(await confirmCandidate({ ...check, store: "123456" }, scoped, now), false);
+  assert.equal(await confirmCandidate({ ...request, store: "123456" }, { ...scoped, confirmedChain: async () => undefined }, now), false);
+  assert.equal(await announce(presence, unassigned, now, installationId), "accepted");
+  assert.equal(await confirmCandidate(check, registry, now), true);
   rows.set("CONSENT#group", {
     InstallationId: installationId,
     Generation: pending.Generation,
@@ -169,6 +184,7 @@ test("a managed installation advertises a fresh signed process key, receives one
   );
   assert.ok(tx.find(op => op.Put?.Item.Envelope));
   assert.equal(valid.storeCode, "store");
+
 });
 
 test("the chain reader binds both hardware identifiers to the management server response", async () => {
@@ -188,6 +204,12 @@ test("the chain reader binds both hardware identifiers to the management server 
       },
     );
   assert.equal(await lookup(answer), "crats");
+  const confirmedLabelStore = { group: "demo", store: "123456" };
+  const restricted = { nodeId: node, hardwareUuid: hardware, confirmedLabelStore };
+  assert.deepEqual(await lookup(restricted), confirmedLabelStore);
+  for (const bad of [{ confirmedGroup: "demo" }, { hardwareUuid: randomUUID() }, { nodeId: "other" },
+    { confirmedLabelStore: { group: "demo", store: "*" } }, { confirmedLabelStore: { group: "demo" } }])
+    assert.equal(await lookup({ ...restricted, ...bad }), undefined);
   assert.equal(await lookup({ ...answer, nodeId: "node//" + "B".repeat(64) }), undefined);
   assert.equal(await lookup({ ...answer, hardwareUuid: randomUUID() }), undefined);
   assert.equal(await lookup({ ...answer, confirmedGroup: "other/crats" }), undefined);

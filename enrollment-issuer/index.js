@@ -223,7 +223,9 @@ async function processConsent(group, installationId, db, sign, clock = seconds, 
     !/^[\w.-]{1,63}$/.test(proof.ComputerName)
   )
     return;
-  if (chain && !(await db.confirmChain(group, installationId, consent.Generation))) return;
+  if (chain && (offer.RestrictedStoreCode !== proof.RestrictedStoreCode || (offer.RestrictedStoreCode && offer.RestrictedStoreCode !== consent.StoreCode)))
+    return;
+  if (chain && !(await db.confirmChain(group, installationId, consent.Generation, consent.StoreCode))) return;
   const claims = {
     version: 3,
     group,
@@ -466,12 +468,12 @@ function runtime() {
   if (!/^arn:aws:kms:eu-west-1:787324535455:key\/[a-f0-9-]{36}$/.test(arn || "")) throw new Error("issuer_configuration");
   deps = {
     db: {
-      confirmChain: async (group, installationId, generation) => {
+      confirmChain: async (group, installationId, generation, store) => {
         const { LambdaClient, InvokeCommand } = require("@aws-sdk/client-lambda");
         const response = await new LambdaClient({}).send(
           new InvokeCommand({
             FunctionName: "label-printer-cloud-private-installation-verifier",
-            Payload: Buffer.from(JSON.stringify({ operation: "confirm-managed-chain", group, installationId, generation })),
+            Payload: Buffer.from(JSON.stringify({ operation: "confirm-managed-chain", group, installationId, generation, store })),
           }),
         );
         if (response.FunctionError || !response.Payload) throw new Error("managed_verifier_unavailable");
