@@ -9,10 +9,15 @@ Parameters:
     Type: String
     Default: ''
     AllowedValues: ['', 'dm-support-label-install-receipts']
+  EnableManagedStoreReceipts:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable only for managed-fleet after verifying the DM Support installation writer.
   InventoryInstallation:
     Type: String
     Default: ''
-    Description: Empty disables inventory collection. Use one installation UUID for a pilot.
+    Description: Empty disables inventory collection. Use one installation UUID for a pilot or managed-fleet for all verified stores.
     AllowedPattern: '^$|^managed-fleet$|^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
   ConsumeConsents:
     Type: String
@@ -20,8 +25,43 @@ Parameters:
     Default: 'false'
 Conditions:
   AttachReceiptPolicy: !Not [!Equals [!Ref ManagedReceiptRoleName, '']]
+  CreateManagedStoreWriter: !And
+    - !Equals [!Ref EnableManagedStoreReceipts, 'true']
+    - !Equals [!Ref InventoryInstallation, 'managed-fleet']
+    - !Equals [!Ref 'AWS::AccountId', '787324535455']
+    - !Equals [!Ref 'AWS::Region', 'eu-west-1']
+    - !Equals [!Ref ManagedReceiptRoleName, '']
   ActivateIssuer: !Equals [!Ref ConsumeConsents, 'true']
 Resources:
+  # The pilot role has an installation-specific permissions boundary. Preserve
+  # it and isolate the managed installer from enrollment and credential writers.
+  ManagedStoreWriter:
+    Type: AWS::IAM::Role
+    Condition: CreateManagedStoreWriter
+    Properties:
+      RoleName: dm-support-label-managed-store-receipts
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/dmsupport-api-cloud-command-invoke-20260410'
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RecordManagedPublicInstallation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
+                Condition:
+                  StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['KEY#*','NODEKEY#node//*']}
+                  'ForAllValues:StringEquals':
+                    'dynamodb:Attributes': [PartitionKey, InstallationId, PublicSpki, NodeId, HardwareUuid, ManagedKeyId, ManagedInstallationId, ObservedAt]
+                  'Null': {'dynamodb:LeadingKeys': 'false', 'dynamodb:Attributes': 'false'}
   ManagedReceiptPolicy:
     Type: AWS::IAM::Policy
     Condition: AttachReceiptPolicy
@@ -99,7 +139,7 @@ Resources:
             - Effect: Allow
               Action: [dynamodb:GetItem]
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
-              Condition: {'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['KEY#*','NODEKEY#*','UNASSIGNED#*','LABEL-ALLOCATION#*']}}
+              Condition: {'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['KEY#*','NODEKEY#*','UNASSIGNED#*','LABEL-ALLOCATION#*','ATTEST#*']}}
             - Effect: Allow
               Action: ssm:GetParameter
               Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dm/kds/registration/dm-support-inventory-read-key'
@@ -153,6 +193,7 @@ Resources:
       CodeUri: ../enrollment-issuer/
       Environment:
         Variables:
+          PANEL_INVENTORY_INSTALLATION: !Ref InventoryInstallation
           ISSUER_KEY_ARN: !GetAtt SigningKey.Arn
           ENROLLMENT_STREAM_ARN: !Ref EnrollmentStreamArn
       Policies:
@@ -203,7 +244,6 @@ Resources:
               Condition:
                 StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
                 'ForAllValues:StringEquals':
-                  'dynamodb:LeadingKeys': ['crats']
                   'dynamodb:Attributes': [group, user_id, store_id, superadmin, pos]
                 'Null': {'dynamodb:LeadingKeys': 'false', 'dynamodb:Attributes': 'false'}
             - Effect: Allow
@@ -219,7 +259,7 @@ Resources:
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'
               Condition:
                 StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
-                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['ATTEST#*', 'OFFER#*','UNASSIGNED#*','CHAIN-ATTEST#*', 'NODEKEY#*', 'TECH#*']}
+                'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['ATTEST#*', 'OFFER#*','UNASSIGNED#*','CHAIN-ATTEST#*', 'NODEKEY#*', 'TECH#*', 'LABEL-ALLOCATION#*']}
             - Effect: Allow
               Action: dynamodb:UpdateItem
               Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/DMLabelPrinterCloudEnrollments'

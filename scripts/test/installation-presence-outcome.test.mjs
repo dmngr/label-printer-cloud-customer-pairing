@@ -98,6 +98,22 @@ test("an accepted presence ends with RequestId SUCCESS and no handled-error mark
   assert.deepEqual(lines, ["RequestId SUCCESS"]);
 });
 
+test("only an accepted in-scope presence may request signed network details", async () => {
+  const prior = process.env.PANEL_INVENTORY_INSTALLATION;
+  try {
+    const { body, tables } = fixture();
+    send = dynamo(tables, () => ({}));
+    process.env.PANEL_INVENTORY_INSTALLATION = randomUUID();
+    assert.deepEqual((await run(verifier.handler, body)).result, { accepted: true });
+    process.env.PANEL_INVENTORY_INSTALLATION = "managed-fleet";
+    assert.deepEqual((await run(verifier.handler, body)).result, { accepted: true, managed: true });
+    assert.deepEqual((await run(verifier.handler, { ...body, signature: "invalid" })).result, { accepted: true });
+  } finally {
+    if (prior === undefined) delete process.env.PANEL_INVENTORY_INSTALLATION;
+    else process.env.PANEL_INVENTORY_INSTALLATION = prior;
+  }
+});
+
 test("a rejected presence prints its suppressed code, then RequestId SUCCESS, and still answers accepted", async () => {
   const { body, tables } = fixture();
   send = dynamo(tables);

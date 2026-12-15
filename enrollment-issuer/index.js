@@ -74,6 +74,7 @@ function panelChecks(consent, now) {
   ];
 }
 
+/** @param {{ PanelUserId: string }} consent @param {{group: string, store: string}} [target] */
 function panelRoleCheck(consent, target = panelTarget) {
   return {
     ConditionCheck: {
@@ -109,30 +110,38 @@ function storePanelChecks(consent, now, target) {
   ];
 }
 
-async function processConsent(group, installationId, db, sign, clock = seconds) {
+async function processConsent(group, installationId, db, sign, clock = seconds, scope = process.env.PANEL_INVENTORY_INSTALLATION) {
   if (typeof group !== "string" || !identifier.test(group) || typeof installationId !== "string" || !uuid.test(installationId)) return;
   const key = prefix => ({ PartitionKey: prefix + "#" + group, InstallationId: installationId });
   const read = prefix => db.get(TABLE, key(prefix));
   const consent = await read("CONSENT");
   if (!consent || consent.DispatchedAt) return;
-  const chain = consent.AuthorityKind === "panel-chain-v1";
-  if (chain && !["commission:unassigned", "commission:unassigned:" + installationId].includes(consent.CommissionScope)) return;
+  const direct = ["panel-session-kds-v1", "panel-session-chain-v1"].includes(consent.AuthorityKind);
+  if (direct && scope !== "managed-fleet" && scope !== installationId) return;
+  const chain = consent.AuthorityKind === "panel-chain-v1" || consent.AuthorityKind === "panel-session-chain-v1";
+  if (chain && !direct && !["commission:unassigned", "commission:unassigned:" + installationId].includes(consent.CommissionScope)) return;
   const [offer, proof] = await Promise.all([read(chain ? "UNASSIGNED" : "OFFER"), read(chain ? "CHAIN-ATTEST" : "ATTEST")]);
   const now = clock();
   // Workforce consent always references the authenticating group member. The older
   // issuer ignores this format because it deliberately omits MembershipHash.
   const workforce = consent?.AuthorityKind === "workforce-v1";
   const memberHash = workforce ? consent.ParentMember : consent?.MembershipHash;
-  const inventoryPanel = chain || consent?.AuthorityKind === "panel-inventory-v1";
+  const inventoryPanel = direct || chain || consent?.AuthorityKind === "panel-inventory-v1";
   const storePanel = inventoryPanel || consent?.AuthorityKind === "panel-store-v1";
   const panel = storePanel || consent?.AuthorityKind === "panel-office-v2";
   if (panel) {
     const m = typeof consent.PanelRequest === "string" && /^office2\.([1-9][0-9]{9})\.[a-f0-9]{64}$/.exec(consent.PanelRequest);
     if (
       (storePanel
-        ? !hex.test(consent.IntegrationHash ?? "") ||
-          !Number.isSafeInteger(consent.GrantRevision) ||
-          consent.GrantRevision < 1 ||
+        ? (direct
+            ? consent.IntegrationHash !== undefined ||
+              consent.GrantRevision !== undefined ||
+              consent.CommissionScope !== undefined ||
+              !/^[a-zA-Z0-9_-]{1,64}$/.test(group) ||
+              !/^[0-9]{1,20}$/.test(consent.StoreCode) ||
+              consent.PanelUserId?.length > 128 ||
+              consent.ExpiresAt > (offer?.ExpiresAt ?? 0)
+            : !hex.test(consent.IntegrationHash ?? "") || !Number.isSafeInteger(consent.GrantRevision) || consent.GrantRevision < 1) ||
           consent.PanelRequest !== undefined ||
           !Number.isSafeInteger(consent.RequestedAt) ||
           consent.RequestedAt > now ||
@@ -264,12 +273,20 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
       .createHash("sha256")
       .update("label-ninja/pickup/v1:" + proof.ChallengeId)
       .digest("hex");
+  // Only session consents originate from the verified DM Panel store route.
+  // Legacy office, Systems and workforce decisions keep their original checks.
+  const boundSession = direct
+    ? " AND RequestedAt=:requested AND attribute_not_exists(IntegrationHash) AND attribute_not_exists(GrantRevision)" +
+      " AND attribute_not_exists(CommissionScope) AND attribute_not_exists(ParentMember) AND attribute_not_exists(SubjectId) AND attribute_not_exists(GrantScope)"
+    : " AND IntegrationHash=:hash AND GrantRevision=:rev";
   await db.commit([
-    ...(storePanel
-      ? storePanelChecks(consent, clock(), { group, store: consent.StoreCode, installation: installationId })
-      : panel
-        ? panelChecks(consent, clock())
-        : [{ ConditionCheck: membership }]),
+    ...(direct
+      ? [panelRoleCheck(consent, { group, store: consent.StoreCode })]
+      : storePanel
+        ? storePanelChecks(consent, clock(), { group, store: consent.StoreCode, installation: installationId })
+        : panel
+          ? panelChecks(consent, clock())
+          : [{ ConditionCheck: membership }]),
     ...(workforce
       ? [
           {
@@ -299,6 +316,25 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
         ExpressionAttributeValues: { ":key": proof.ManagedKeyId, ":id": installationId, ":hw": proof.HardwareUuid },
       },
     },
+    ...(direct && !chain
+      ? [
+          {
+            ConditionCheck: {
+              TableName: "DMKdsManagedDeviceClaims",
+              Key: { IdentityKey: "NODE#" + proof.NodeId },
+              ConditionExpression: "store_id=:store AND server_id=:server",
+              ExpressionAttributeValues: { ":store": consent.StoreCode, ":server": consent.ServerId },
+            },
+          },
+          {
+            ConditionCheck: {
+              TableName: TABLE,
+              Key: { PartitionKey: "LABEL-ALLOCATION#" + installationId, InstallationId: "ACTIVE" },
+              ConditionExpression: "attribute_not_exists(PartitionKey)",
+            },
+          },
+        ]
+      : []),
     ...(chain
       ? [
           {
@@ -372,21 +408,22 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
         ConditionExpression:
           match +
           (storePanel
-            ? " AND AuthorityKind=:kind AND IntegrationHash=:hash AND GrantRevision=:rev AND PanelUserId=:user AND ExpiresAt=:expiry AND attribute_not_exists(PanelRequest) AND attribute_not_exists(MembershipHash)"
+            ? " AND AuthorityKind=:kind" +
+              boundSession +
+              " AND PanelUserId=:user AND ExpiresAt=:expiry AND attribute_not_exists(PanelRequest) AND attribute_not_exists(MembershipHash)"
             : panel
               ? " AND AuthorityKind = :kind AND PanelRequest = :request AND PanelUserId = :user AND ExpiresAt = :expiry AND attribute_not_exists(MembershipHash) AND attribute_not_exists(ParentMember)"
               : workforce
                 ? " AND AuthorityKind = :kind AND GrantScope = :scope AND ParentMember = :member AND SubjectId = :subject AND GrantRevision = :revision AND attribute_not_exists(MembershipHash)"
                 : " AND MembershipHash = :member AND attribute_not_exists(AuthorityKind)") +
-          (chain ? " AND CommissionScope=:commission" : "") +
+          (chain && !direct ? " AND CommissionScope=:commission" : "") +
           " AND attribute_not_exists(DispatchedAt) AND ExpiresAt > :when",
         ExpressionAttributeValues: {
           ...target,
           ...(storePanel
             ? {
                 ":kind": consent.AuthorityKind,
-                ":hash": consent.IntegrationHash,
-                ":rev": consent.GrantRevision,
+                ...(direct ? { ":requested": consent.RequestedAt } : { ":hash": consent.IntegrationHash, ":rev": consent.GrantRevision }),
                 ":user": consent.PanelUserId,
                 ":expiry": consent.ExpiresAt,
               }
@@ -396,7 +433,7 @@ async function processConsent(group, installationId, db, sign, clock = seconds) 
           ...(workforce
             ? { ":kind": "workforce-v1", ":scope": consent.GrantScope, ":subject": consent.SubjectId, ":revision": consent.GrantRevision }
             : {}),
-          ...(chain && { ":commission": consent.CommissionScope }),
+          ...(chain && !direct && { ":commission": consent.CommissionScope }),
           ":when": clock(),
           ":id": claims.credentialId,
         },

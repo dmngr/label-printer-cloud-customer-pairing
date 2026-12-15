@@ -55,7 +55,7 @@ function setup(panel = false) {
       msg => sign("sha256", msg, issuer.privateKey),
       () => now,
     );
-  return { dispatch, consent, offer, proof, commits, installationId, revision };
+  return { db, rows, dispatch, consent, offer, proof, commits, installationId, revision };
 }
 test("a single consent delivers only a process-sealed device credential and all final conditions are present", async () => {
   const f = setup();
@@ -275,4 +275,102 @@ test("an inventory pairing binds the selected installation, store, principal and
   assert.equal(grant.ExpressionAttributeValues[":scope"], "commission:kds:" + f.installationId);
   assert.deepEqual(grant.ExpressionAttributeValues[":stores"], [f.consent.StoreCode]);
   assert.equal(f.commits[0].find(x => x.Update).Update.ExpressionAttributeValues[":kind"], "panel-inventory-v1");
+});
+
+function sessionFixture(chain = false) {
+  const f = setup();
+  delete f.consent.MembershipHash;
+  Object.assign(f.consent, {
+    PanelUserId: "store-admin",
+    AuthorityKind: chain ? "panel-session-chain-v1" : "panel-session-kds-v1",
+    StoreCode: "654321",
+    RequestedAt: 100000,
+    ExpiresAt: 100055,
+  });
+  f.offer.ComputerName = f.proof.ComputerName;
+  if (chain) {
+    for (const row of [f.offer, f.proof]) {
+      delete row.StoreCode;
+      row.ServerId = f.consent.ServerId = "label-ninja:" + f.installationId;
+    }
+    f.rows.delete("OFFER#group-a");
+    f.rows.delete("ATTEST#group-a");
+    f.rows.set("UNASSIGNED#group-a", f.offer);
+    f.rows.set("CHAIN-ATTEST#group-a", f.proof);
+  } else f.proof.StoreCode = f.offer.StoreCode = f.consent.StoreCode;
+  const deliver = (scope = "managed-fleet") =>
+    processConsent(
+      "group-a",
+      f.installationId,
+      f.db,
+      msg => sign("sha256", msg, issuer.privateKey),
+      () => 100000,
+      scope,
+    );
+  return { ...f, deliver };
+}
+test("a verified Panel session requires live store authority and exact physical KDS at the atomic handoff, without a grant", async () => {
+  const f = sessionFixture();
+  await f.deliver("");
+  await f.deliver(randomUUID());
+  assert.equal(f.commits.length, 0);
+  await f.deliver(f.installationId);
+  await f.deliver();
+  assert.equal(f.commits.length, 1);
+  const tx = f.commits[0],
+    checks = tx.filter(t => t.ConditionCheck).map(t => t.ConditionCheck);
+  assert.deepEqual(checks[0].Key, { group: "group-a", user_id: "store-admin" });
+  assert.equal(checks[0].TableName, "paneldelivery_users");
+  assert.match(checks[0].ConditionExpression, /superadmin=:yes/);
+  assert.equal(checks[0].ExpressionAttributeValues[":store"], "654321");
+  assert.ok(!checks.some(c => c.TableName.includes("SystemsGrants")));
+  const claim = checks.find(c => c.TableName === "DMKdsManagedDeviceClaims");
+  assert.equal(claim.Key.IdentityKey, "NODE#" + f.proof.NodeId);
+  assert.equal(claim.ExpressionAttributeValues[":server"], f.proof.ServerId);
+  assert.equal(checks.find(c => c.TableName === "localservers").ExpressionAttributeValues[":rev"], f.revision);
+  assert.ok(checks.some(c => c.Key.PartitionKey === "LABEL-ALLOCATION#" + f.installationId));
+  const update = tx.find(t => t.Update).Update;
+  assert.match(update.ConditionExpression, /attribute_not_exists\(IntegrationHash\)/);
+  assert.equal(update.ExpressionAttributeValues[":requested"], 100000);
+  assert.equal(tx.filter(t => t.Put).length, 1);
+  assert.ok(tx.at(-1).Put.Item.PartitionKey.startsWith("PICKUP#"));
+});
+test("no session crossover, stale decision or mixed authority can issue a credential", async () => {
+  for (const fragment of [
+    { GrantRevision: 1 },
+    { IntegrationHash: "a".repeat(64) },
+    { CommissionScope: "commission:unassigned" },
+    { PanelRequest: "unexpected" },
+    { MembershipHash: "a".repeat(64) },
+    { RequestedAt: 99000 },
+    { RequestedAt: 100001 },
+    { ExpiresAt: 100061 },
+    { PanelUserId: "" },
+    { PanelUserId: "x".repeat(129) },
+    { StoreCode: "999999" },
+    { Generation: randomUUID() },
+  ]) {
+    const f = sessionFixture();
+    Object.assign(f.consent, fragment);
+    await f.deliver();
+    assert.equal(f.commits.length, 0);
+  }
+});
+test("unassigned selection requires a new managed chain check and a single allocation with no KDS claim", async () => {
+  const f = sessionFixture(true);
+  f.db.confirmChain = async () => false;
+  await f.deliver();
+  assert.equal(f.commits.length, 0);
+  f.db.confirmChain = async (group, id, generation) => group === "group-a" && id === f.installationId && generation === f.consent.Generation;
+  await f.deliver();
+  assert.equal(f.commits.length, 1);
+  const tx = f.commits[0],
+    allocation = tx.find(t => t.Put?.Item.GroupId).Put;
+  assert.equal(allocation.Item.GrantedBy, "store-admin");
+  assert.equal(allocation.Item.StoreCode, "654321");
+  assert.match(allocation.ConditionExpression, /attribute_not_exists/);
+  assert.equal(
+    tx.find(t => t.ConditionCheck?.TableName === "DMKdsManagedDeviceClaims").ConditionCheck.ConditionExpression,
+    "attribute_not_exists(IdentityKey)",
+  );
 });
