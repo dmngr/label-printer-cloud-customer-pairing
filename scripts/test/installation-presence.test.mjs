@@ -226,7 +226,9 @@ test("network listing and pairing require the same live managed KDS claim and at
       dm_support_device: { node_id: node, hardware_uuid: hw, revision: rev },
     },
   };
-  const db = { get: async (table, key) => records[key.PartitionKey ?? table] };
+  const allocation = "LABEL-ALLOCATION#" + installationId;
+  let allocated = false;
+  const db = { get: async (table, key) => (key.PartitionKey === allocation ? (allocated ? {} : undefined) : records[key.PartitionKey ?? table]) };
   const confirm = (body = req, scope = "managed-fleet") => confirmStore(body, db, now, scope);
   assert.equal(await confirm(), true);
   assert.equal(await confirm(req, installationId), true);
@@ -235,18 +237,20 @@ test("network listing and pairing require the same live managed KDS claim and at
   assert.equal(await confirm({ ...req, group: "group-b" }), false);
   assert.equal(await confirm({ ...req, generation: randomUUID() }), false);
   assert.equal(await confirm({ ...req, ip: "203.0.113.1" }), false);
-  for (const [row, key, value] of [
+  /** @type {Array<[Record<string, unknown>,string,unknown]>} */
+  const changes = [
     [proof, "ExpiresAt", now],
     [records.localservers, "active", false],
     [records.localservers.dm_support_device, "revision", randomUUID()],
     [records.DMKdsManagedDeviceClaims, "server_id", "other"],
     [records["NODEKEY#" + node], "HardwareUuid", randomUUID()],
-  ]) {
+  ];
+  for (const [row, key, value] of changes) {
     const before = row[key];
     row[key] = value;
     assert.equal(await confirm(), false);
     row[key] = before;
   }
-  records["LABEL-ALLOCATION#" + installationId] = {};
+  allocated = true;
   assert.equal(await confirm(), false);
 });

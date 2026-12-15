@@ -74,6 +74,7 @@ function panelChecks(consent, now) {
   ];
 }
 
+/** @param {{ PanelUserId: string }} consent @param {{group: string, store: string}} [target] */
 function panelRoleCheck(consent, target = panelTarget) {
   return {
     ConditionCheck: {
