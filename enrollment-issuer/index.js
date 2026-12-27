@@ -526,6 +526,7 @@ exports.handler = async event => {
       break;
     }
   }
+  if (failed.length === 0) console.log("RequestId SUCCESS");
   return { batchItemFailures: failed };
 };
 exports.processConsent = processConsent;
